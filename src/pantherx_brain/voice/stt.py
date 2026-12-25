@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import io
 import subprocess
 import tempfile
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from numbers import Real
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -32,6 +34,98 @@ def pcm_to_wav_bytes(audio: AudioFrame) -> bytes:
     return buffer.getvalue()
 
 
+
+NO_SPEECH_PROB_THRESHOLD = 0.6
+COMPRESSION_RATIO_THRESHOLD = 2.4
+_MIN_REPETITION_RUN = 8
+_REPETITION_DOMINANCE = 0.70
+_MIN_DOMINANCE_LENGTH = 12
+
+
+def _max_consecutive_repeats(text: str, unit_size: int) -> int:
+    """Return the longest run of a back-to-back repeated ``unit_size``-char unit."""
+    best = 1
+    n = len(text)
+    for offset in range(unit_size):
+        run = 1
+        index = offset + unit_size
+        while index + unit_size <= n:
+            if text[index : index + unit_size] == text[index - unit_size : index]:
+                run += 1
+                best = max(best, run)
+            else:
+                run = 1
+            index += unit_size
+    return best
+
+
+def _dominant_unit_share(text: str, unit_size: int) -> float:
+    """Return the fraction of ``text`` covered by its most frequent ``unit_size``-char unit."""
+    counts: dict[str, int] = {}
+    for index in range(0, len(text) - unit_size + 1):
+        unit = text[index : index + unit_size]
+        counts[unit] = counts.get(unit, 0) + 1
+    if not counts:
+        return 0.0
+    top = max(counts.values())
+    return min(1.0, top * unit_size / len(text))
+
+
+def is_hallucinated_transcript(text: str) -> bool:
+    """Detect Whisper repetition-loop hallucinations such as 'වවවව...' or 'ʻɪʰɪʰɪʰ...'.
+
+    A transcript is treated as hallucinated when a 1-3 character unit repeats
+    back-to-back at least 8 times, or when (for longer strings) one such unit
+    dominates more than 70% of the characters. Normal English commands are
+    never flagged.
+    """
+    compact = "".join(text.split()).lower()
+    if len(compact) < _MIN_REPETITION_RUN:
+        return False
+    for unit_size in (1, 2, 3):
+        if _max_consecutive_repeats(compact, unit_size) >= _MIN_REPETITION_RUN:
+            return True
+        if (
+            len(compact) >= _MIN_DOMINANCE_LENGTH
+            and _dominant_unit_share(compact, unit_size) > _REPETITION_DOMINANCE
+        ):
+            return True
+    return False
+
+
+def _segments_indicate_silence(segments: object) -> bool:
+    """Return True when every Whisper segment looks like non-speech or a repetition loop."""
+    if not isinstance(segments, Sequence) or isinstance(segments, (str, bytes)) or not segments:
+        return False
+    for segment in segments:
+        if not isinstance(segment, Mapping):
+            return False
+        no_speech = segment.get("no_speech_prob")
+        compression = segment.get("compression_ratio")
+        high_no_speech = isinstance(no_speech, Real) and float(no_speech) >= NO_SPEECH_PROB_THRESHOLD
+        high_compression = isinstance(compression, Real) and float(compression) >= COMPRESSION_RATIO_THRESHOLD
+        if not (high_no_speech or high_compression):
+            return False
+    return True
+
+
+def _supported_kwargs(func: Callable[..., Any], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop keyword arguments the callable cannot accept (e.g. narrow test fakes)."""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    params = signature.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {
+        key: value
+        for key, value in kwargs.items()
+        if key in params
+        and params[key].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
 class MlxWhisperSTT:
     """Primary local STT backend using mlx-whisper (lazy-imported for Apple Silicon)."""
 
@@ -39,9 +133,11 @@ class MlxWhisperSTT:
         self,
         model: str = "mlx-community/whisper-small-mlx",
         *,
+        language: str | None = "en",
         importer: Callable[[str], Any] = importlib.import_module,
     ) -> None:
         self.model = model
+        self.language = language
         self._importer = importer
 
     def transcribe(self, audio: AudioFrame) -> str:
@@ -59,14 +155,39 @@ class MlxWhisperSTT:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
             tmp.write(wav_bytes)
             tmp.flush()
+            decode_kwargs: dict[str, Any] = {
+                "condition_on_previous_text": False,
+                "no_speech_threshold": NO_SPEECH_PROB_THRESHOLD,
+            }
+            if self.language:
+                decode_kwargs["language"] = self.language
+            decode_kwargs = _supported_kwargs(mlx_whisper.transcribe, decode_kwargs)
             try:
-                result = mlx_whisper.transcribe(tmp.name, path_or_hf_repo=self.model)
+                result = mlx_whisper.transcribe(
+                    tmp.name,
+                    path_or_hf_repo=self.model,
+                    **decode_kwargs,
+                )
+            except TypeError as type_exc:
+                if not decode_kwargs:
+                    raise STTError(f"mlx-whisper transcription failed: {type_exc}") from type_exc
+                try:
+                    # Older mlx-whisper builds or narrow fakes may reject the decoding kwargs.
+                    result = mlx_whisper.transcribe(tmp.name, path_or_hf_repo=self.model)
+                except Exception as exc:
+                    raise STTError(f"mlx-whisper transcription failed: {exc}") from exc
             except Exception as exc:
                 raise STTError(f"mlx-whisper transcription failed: {exc}") from exc
 
         if isinstance(result, dict):
-            return str(result.get("text", "")).strip()
-        return str(result).strip()
+            if _segments_indicate_silence(result.get("segments")):
+                return ""
+            text = str(result.get("text", "")).strip()
+        else:
+            text = str(result).strip()
+        if is_hallucinated_transcript(text):
+            return ""
+        return text
 
 
 class WhisperCppSTT:
@@ -141,7 +262,7 @@ def create_stt(
     """Instantiate the configured local STT backend."""
     backend = config.stt_backend.strip().lower()
     if backend == "mlx_whisper":
-        return MlxWhisperSTT(model=config.stt_model)
+        return MlxWhisperSTT(model=config.stt_model, language=config.stt_language)
     if backend == "whisper_cpp":
         return WhisperCppSTT(
             binary=whisper_cpp_binary,
@@ -149,7 +270,7 @@ def create_stt(
         )
     if backend == "auto":
         return FallbackSTT(
-            primary=MlxWhisperSTT(model=config.stt_model),
+            primary=MlxWhisperSTT(model=config.stt_model, language=config.stt_language),
             fallback=WhisperCppSTT(
                 binary=whisper_cpp_binary,
                 model_path=whisper_cpp_model,

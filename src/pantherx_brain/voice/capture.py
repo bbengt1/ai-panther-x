@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import array
 import importlib
+import math
 import re
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -28,6 +31,39 @@ class AudioFrame:
 
 class AudioCapture(Protocol):
     def capture_utterance(self) -> AudioFrame: ...
+
+
+
+def compute_pcm16_rms(pcm_bytes: bytes) -> float:
+    """Return the normalized RMS level in [0.0, 1.0] of 16-bit signed little-endian PCM.
+
+    Uses only the standard library so the default install stays dependency-free.
+    Empty input, or input whose length is not a whole number of 16-bit samples,
+    returns 0.0.
+    """
+    if not pcm_bytes or len(pcm_bytes) % 2 != 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(bytes(pcm_bytes))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    total = 0.0
+    for sample in samples:
+        total += float(sample) * float(sample)
+    rms = math.sqrt(total / len(samples)) / 32768.0
+    return min(1.0, rms)
+
+
+def is_silent_audio(audio: AudioFrame, threshold: float = 0.008) -> bool:
+    """Return True when an AudioFrame's RMS energy is below ``threshold``.
+
+    A threshold of 0.0 (or negative) disables silence gating entirely.
+    """
+    if threshold <= 0.0:
+        return False
+    return compute_pcm16_rms(audio.pcm_bytes) < threshold
 
 
 def resolve_input_device(

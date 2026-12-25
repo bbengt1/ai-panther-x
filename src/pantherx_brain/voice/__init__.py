@@ -5,7 +5,9 @@ from .capture import (
     ScriptedAudioCapture,
     SoundDeviceAudioCapture,
     WakeWordGate,
+    compute_pcm16_rms,
     extract_wake_command,
+    is_silent_audio,
     resolve_input_device,
 )
 from .fast_path import STOP_KEYWORDS, EmergencySafetyFastPath, SafetyFastPath, is_safety_stop
@@ -53,11 +55,13 @@ __all__ = [
     "VoiceLoop",
     "VoiceTurnResult",
     "WakeWordGate",
+    "compute_pcm16_rms",
     "WhisperCppSTT",
     "create_stt",
     "create_tts",
     "extract_wake_command",
     "is_safety_stop",
+    "is_silent_audio",
     "pcm_to_wav_bytes",
     "resolve_input_device",
 ]

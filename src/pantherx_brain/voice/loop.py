@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .capture import AudioCapture, WakeWordGate
+from .capture import AudioCapture, WakeWordGate, is_silent_audio
 from .stt import SpeechToText
 from .tts import TextToSpeech
 
@@ -72,6 +72,12 @@ class VoiceLoop:
 
     def run_once(self, requested_by: str = "voice") -> VoiceTurnResult:
         frame = self.capture.capture_utterance()
+        # Silence/energy gate: never hand silent or near-silent windows to Whisper,
+        # which otherwise hallucinates repetition loops on room noise.
+        threshold = self.brain.config.voice.silence_rms_threshold
+        if frame.pcm_bytes and is_silent_audio(frame, threshold=threshold):
+            logger.debug("Skipping STT for silent audio frame (threshold=%.4f)", threshold)
+            return VoiceTurnResult(transcript="", ignored=True)
         transcript = self.stt.transcribe(frame)
         return self.process_transcript(transcript, requested_by=requested_by)
 
