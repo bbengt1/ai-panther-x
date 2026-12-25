@@ -22,7 +22,7 @@ class VoiceConfig:
     tts_backend: str = "say"  # "say" | "kokoro" | "piper"
     tts_voice: str | None = None
     sample_rate_hz: int = 16000
-    silence_rms_threshold: float = 0.008  # 0.0 disables the pre-STT silence gate
+    silence_rms_threshold: float = 0.002  # 0.0 disables the pre-STT silence gate
     stt_language: str | None = "en"
 
 
