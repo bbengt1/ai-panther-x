@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -267,33 +268,104 @@ def validate_tool_call(name: Any, arguments: Any) -> ToolCall:
     return ToolCall(name=tool_name, arguments=clean_args)
 
 
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```[ \t]*[A-Za-z0-9_-]*[ \t]*\r?\n?(.*?)```", re.DOTALL)
+
+
+def _iter_json_objects(text: str) -> list[str]:
+    """Return top-level balanced `{...}` substrings, ignoring braces inside JSON strings."""
+    objects: list[str] = []
+    depth = 0
+    start = -1
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"' and depth > 0:
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start != -1:
+                objects.append(text[start : index + 1])
+                start = -1
+    return objects
+
+
+def _tool_call_from_json_value(value: Any) -> ToolCall | None:
+    """Convert a decoded JSON value into a strictly validated ToolCall, if it looks like one."""
+    if isinstance(value, list):
+        for item in value:
+            found = _tool_call_from_json_value(item)
+            if found is not None:
+                return found
+        return None
+    if not isinstance(value, dict):
+        return None
+    if "function" in value:
+        fn = value["function"]
+        if isinstance(fn, dict):
+            return validate_tool_call(fn.get("name"), fn.get("arguments", fn.get("args")))
+        if isinstance(fn, str):
+            return validate_tool_call(fn, value.get("arguments", value.get("args", {})))
+        return None
+    if "name" in value or "tool" in value:
+        tool_name = value.get("name", value.get("tool"))
+        arguments = value.get("arguments", value.get("args", {}))
+        return validate_tool_call(tool_name, arguments)
+    if "tool_calls" in value:
+        return _tool_call_from_json_value(value["tool_calls"])
+    return None
+
+
 def _extract_json_tool_call(text: str) -> ToolCall | None:
-    """Attempt to parse a JSON tool-call object from plain model text."""
+    """Attempt to parse a JSON tool-call object from plain model text.
+
+    Handles Qwen-style `<tool_call>{...}</tool_call>` blocks, fenced
+    ```json ... ``` blocks, raw JSON objects, and JSON embedded in prose.
+    Supported shapes: `{"name"|"tool": ..., "arguments"|"args": ...}` and
+    `{"function": {"name": ..., "arguments": ...}}`. Raises
+    InvalidToolCallError when a tool-call-shaped object fails strict validation.
+    """
     stripped = text.strip()
     if not stripped:
         return None
-    if stripped.startswith("```"):
-        lines = stripped.splitlines()
-        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
-            stripped = "\n".join(lines[1:-1]).strip()
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    candidate = stripped[start : end + 1]
-    try:
-        obj = json.loads(candidate)
-    except ValueError:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    if "function" in obj and isinstance(obj["function"], dict):
-        fn = obj["function"]
-        return validate_tool_call(fn.get("name"), fn.get("arguments"))
-    if "name" in obj or "tool" in obj:
-        tool_name = obj.get("name", obj.get("tool"))
-        arguments = obj.get("arguments", obj.get("args", {}))
-        return validate_tool_call(tool_name, arguments)
+
+    candidates: list[str] = []
+    candidates.extend(match.strip() for match in _TOOL_CALL_TAG_RE.findall(stripped))
+    candidates.extend(match.strip() for match in _CODE_FENCE_RE.findall(stripped))
+    candidates.append(stripped)
+
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            whole = json.loads(candidate)
+        except ValueError:
+            whole = None
+        if whole is not None:
+            found = _tool_call_from_json_value(whole)
+            if found is not None:
+                return found
+            continue
+        for obj_text in _iter_json_objects(candidate):
+            try:
+                obj = json.loads(obj_text)
+            except ValueError:
+                continue
+            found = _tool_call_from_json_value(obj)
+            if found is not None:
+                return found
     return None
 
 
@@ -306,8 +378,18 @@ def build_planner_messages(context: PlannerContext) -> list[dict[str, str]]:
 
     system_prompt = (
         f"You are {context.robot_name}, the local AI brain for a Panther X quadruped robot. "
-        "Choose exactly one of the allowed tools (speak, look_for, navigate_to, patrol, stop, describe_scene) "
-        "to handle the operator's request. Never invent tools or free-form motor commands.\n"
+        "You must respond with exactly one tool call chosen from the allowed tools "
+        "(speak, look_for, navigate_to, patrol, stop, describe_scene). "
+        "Never invent tools or free-form motor commands, and never answer in plain text.\n"
+        "Tool selection guide:\n"
+        "- 'what do you see', 'what can you see', 'describe the room/scene' -> describe_scene\n"
+        "- 'find X', 'look for X', 'where is X', 'do you see X' -> look_for with object=X\n"
+        "- 'go to X', 'move to X', 'navigate to X' -> navigate_to with target=X\n"
+        "- 'patrol', 'patrol the area' -> patrol\n"
+        "- 'stop', 'freeze', 'halt' -> stop\n"
+        "- greetings, small talk, and other questions -> speak with a short text reply\n"
+        'If you cannot use the tool_calls field, reply with only this JSON: '
+        '{"name": "<tool>", "arguments": {...}}\n'
         f"Robot state: mode={state.mode.value}, battery={state.battery_percent:.1f}%, "
         f"fault={fault}, manual_override={state.manual_override}, last_task={last_task}.\n"
         f"Live scene: {scene_summary}"
