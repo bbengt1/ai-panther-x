@@ -8,6 +8,7 @@ from .memory import MemoryStore
 from .models import CommandName, PlannedAction, RobotCommand, RobotState
 from .robot_api import RobotAdapter
 from .safety import SafetyError, SafetyPolicy
+from .voice.fast_path import EmergencySafetyFastPath, SafetyFastPath
 
 
 @dataclass(slots=True)
@@ -25,11 +26,13 @@ class BrainService:
         adapter: RobotAdapter,
         memory: MemoryStore,
         safety: SafetyPolicy | None = None,
+        fast_path: SafetyFastPath | None = None,
     ) -> None:
         self.config = config
         self.adapter = adapter
         self.memory = memory
         self.safety = safety or SafetyPolicy(config.safety)
+        self.fast_path: SafetyFastPath = fast_path or EmergencySafetyFastPath(adapter)
 
     def get_state(self) -> RobotState:
         return self.adapter.get_state()
@@ -46,13 +49,26 @@ class BrainService:
     def handle_utterance(self, utterance: str, requested_by: str = "operator") -> BrainResponse:
         transcript = utterance.strip()
         self.memory.log_event("transcript", transcript)
-        self.adapter.heartbeat()
 
         if not transcript:
+            self.adapter.heartbeat()
             return self._respond(False, transcript, "I did not hear anything.")
-        if transcript.lower() in {"status", "state"}:
+
+        fast_stop = self.fast_path.handle_if_stop(transcript)
+        if fast_stop is not None:
+            self.memory.log_event("fast_path_stop", transcript)
+            self.memory.log_event("command", CommandName.STOP.value)
+            self.memory.remember("last_task", "stopping")
+            self.memory.log_event("response", fast_stop.message)
+            self._log_state_snapshot(fast_stop.state)
+            return BrainResponse(fast_stop.accepted, transcript, fast_stop.message, fast_stop.state)
+
+        self.adapter.heartbeat()
+
+        normalized = self._normalize_utterance(transcript)
+        if normalized in {"status", "state"}:
             return self._respond(True, transcript, self._status_summary(self.get_state()))
-        if "what were you doing" in transcript.lower() or "last task" in transcript.lower():
+        if "what were you doing" in normalized or "last task" in normalized:
             return self._respond(True, transcript, self.recall_last_task())
 
         planned = self.plan_utterance(transcript, requested_by=requested_by)
@@ -73,13 +89,17 @@ class BrainService:
         self._log_state_snapshot(result.state)
         return BrainResponse(result.accepted, transcript, result.message, result.state)
 
-    def plan_utterance(self, utterance: str, requested_by: str) -> PlannedAction | None:
+    def _normalize_utterance(self, utterance: str) -> str:
         normalized = utterance.strip().lower()
         wake = f"{self.config.robot_name.lower()},"
         if normalized.startswith(wake):
             normalized = normalized[len(wake):].strip()
         elif normalized.startswith(self.config.robot_name.lower()):
             normalized = normalized[len(self.config.robot_name):].strip(" ,")
+        return normalized.rstrip(".!?").strip()
+
+    def plan_utterance(self, utterance: str, requested_by: str) -> PlannedAction | None:
+        normalized = self._normalize_utterance(utterance)
 
         if normalized in {"stand", "stand up"}:
             return PlannedAction(RobotCommand(CommandName.STAND, requested_by=requested_by), "standing by")
@@ -96,7 +116,9 @@ class BrainService:
         if normalized in {"snapshot", "capture snapshot", "take a picture"}:
             return PlannedAction(RobotCommand(CommandName.CAPTURE_SNAPSHOT, requested_by=requested_by), "capturing a snapshot")
         if normalized.startswith("say "):
-            text = utterance.strip()[4:]
+            raw = utterance.strip()
+            say_idx = raw.lower().find("say ")
+            text = raw[say_idx + 4 :].strip()
             return PlannedAction(
                 RobotCommand(CommandName.SPEAK, value=text, requested_by=requested_by),
                 f'speaking "{text}"',

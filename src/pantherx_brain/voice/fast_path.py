@@ -4,6 +4,8 @@ import re
 from typing import Protocol
 
 from ..models import CommandResult
+from ..robot_api import RobotAdapter
+from .tts import TextToSpeech
 
 STOP_KEYWORDS: frozenset[str] = frozenset({"stop", "freeze", "halt"})
 _TOKEN_RE = re.compile(r"[a-z]+")
@@ -19,3 +21,30 @@ class SafetyFastPath(Protocol):
     """Intercepts stop/freeze/halt utterances and halts without waiting for the LLM."""
 
     def handle_if_stop(self, transcript: str) -> CommandResult | None: ...
+
+
+class EmergencySafetyFastPath:
+    """Concrete fail-safe fast-path that halts the robot directly via emergency_stop()."""
+
+    def __init__(
+        self,
+        adapter: RobotAdapter,
+        *,
+        tts: TextToSpeech | None = None,
+        confirmation_text: str | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self.tts = tts
+        self.confirmation_text = confirmation_text
+
+    def handle_if_stop(self, transcript: str) -> CommandResult | None:
+        if not is_safety_stop(transcript):
+            return None
+
+        result = self.adapter.emergency_stop()
+        reply = self.confirmation_text or result.message or "Stopping."
+        if self.tts is not None:
+            self.tts.speak(reply)
+        if reply != result.message:
+            return CommandResult(result.accepted, reply, result.state)
+        return result

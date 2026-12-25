@@ -1,14 +1,63 @@
-from .capture import AudioCapture, AudioFrame
-from .fast_path import STOP_KEYWORDS, SafetyFastPath, is_safety_stop
-from .stt import SpeechToText
-from .tts import TextToSpeech
+from .capture import (
+    AudioCapture,
+    AudioCaptureError,
+    AudioFrame,
+    ScriptedAudioCapture,
+    SoundDeviceAudioCapture,
+    WakeWordGate,
+    extract_wake_command,
+    resolve_input_device,
+)
+from .fast_path import STOP_KEYWORDS, EmergencySafetyFastPath, SafetyFastPath, is_safety_stop
+from .loop import VoiceLoop, VoiceTurnResult
+from .stt import (
+    FallbackSTT,
+    MlxWhisperSTT,
+    SpeechToText,
+    STTError,
+    WhisperCppSTT,
+    create_stt,
+    pcm_to_wav_bytes,
+)
+from .tts import (
+    KokoroTTS,
+    MacOSSayTTS,
+    NullTTS,
+    PiperTTS,
+    RecordingTTS,
+    TextToSpeech,
+    TTSError,
+    create_tts,
+)
 
 __all__ = [
     "AudioCapture",
+    "AudioCaptureError",
     "AudioFrame",
+    "EmergencySafetyFastPath",
+    "FallbackSTT",
+    "KokoroTTS",
+    "MacOSSayTTS",
+    "MlxWhisperSTT",
+    "NullTTS",
+    "PiperTTS",
+    "RecordingTTS",
     "STOP_KEYWORDS",
+    "STTError",
     "SafetyFastPath",
+    "ScriptedAudioCapture",
+    "SoundDeviceAudioCapture",
     "SpeechToText",
+    "TTSError",
     "TextToSpeech",
+    "VoiceLoop",
+    "VoiceTurnResult",
+    "WakeWordGate",
+    "WhisperCppSTT",
+    "create_stt",
+    "create_tts",
+    "extract_wake_command",
     "is_safety_stop",
+    "pcm_to_wav_bytes",
+    "resolve_input_device",
 ]
