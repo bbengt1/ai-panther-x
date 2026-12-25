@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -11,19 +12,19 @@ from .tts import TextToSpeech
 if TYPE_CHECKING:
     from ..brain import BrainResponse, BrainService
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(slots=True)
 class VoiceTurnResult:
-    """Outcome of one voice capture -> transcribe -> brain -> speak turn."""
-
     transcript: str
-    ignored: bool = False
+    ignored: bool
     response: BrainResponse | None = None
     spoken_text: str | None = None
 
 
 class VoiceLoop:
-    """Local voice loop connecting AudioCapture, STT, BrainService, and TTS."""
+    """Connects local audio capture -> STT -> BrainService (with safety fast-path) -> TTS."""
 
     def __init__(
         self,
@@ -56,8 +57,11 @@ class VoiceLoop:
         response = self.brain.handle_utterance(gated, requested_by=requested_by)
         spoken: str | None = None
         if response.spoken_response.strip():
-            self.tts.speak(response.spoken_response)
-            spoken = response.spoken_response
+            try:
+                self.tts.speak(response.spoken_response)
+                spoken = response.spoken_response
+            except Exception as exc:
+                logger.warning("VoiceLoop TTS failed after handling utterance: %s", exc)
 
         return VoiceTurnResult(
             transcript=cleaned,

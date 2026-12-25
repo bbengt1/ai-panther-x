@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Protocol
 
 from ..models import CommandResult
 from ..robot_api import RobotAdapter
 from .tts import TextToSpeech
+
+logger = logging.getLogger(__name__)
 
 STOP_KEYWORDS: frozenset[str] = frozenset({"stop", "freeze", "halt"})
 _TOKEN_RE = re.compile(r"[a-z]+")
@@ -44,7 +47,10 @@ class EmergencySafetyFastPath:
         result = self.adapter.emergency_stop()
         reply = self.confirmation_text or result.message or "Stopping."
         if self.tts is not None:
-            self.tts.speak(reply)
+            try:
+                self.tts.speak(reply)
+            except Exception as exc:
+                logger.warning("Fast-path TTS confirmation failed after emergency_stop: %s", exc)
         if reply != result.message:
             return CommandResult(result.accepted, reply, result.state)
         return result
