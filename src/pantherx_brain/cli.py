@@ -5,12 +5,13 @@ from pathlib import Path
 
 from .adapters.sim_adapter import SimRobotAdapter
 from .brain import BrainService
-from .config import BrainConfig, LLMConfig, VoiceConfig
+from .config import BrainConfig, LLMConfig, VisionConfig, VoiceConfig
 from .dashboard import run_dashboard
 from .llm import BrainPlanner
 from .memory import MemoryStore
 from .navigation import LocalNavigator, Navigator, RobotController, SimulatedRobotController
 from .perception import PerceptionProvider
+from .poc import run_poc
 from .safety import SafetyPolicy
 from .vision.scene import SceneStateStore
 from .vision.vlm import SceneDescriber
@@ -189,6 +190,114 @@ def build_parser() -> argparse.ArgumentParser:
     voice_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
     _add_llm_arguments(voice_parser)
 
+    vision_defaults = VisionConfig()
+    poc_parser = subparsers.add_parser(
+        "poc",
+        help="Run the unified MacBook PoC (voice + vision + brain + simulated nav + dashboard)",
+    )
+    poc_parser.add_argument(
+        "--mode",
+        choices=["ptt", "wake", "push_to_talk", "wake_word"],
+        default="ptt",
+        help="Voice trigger mode: push-to-talk (ptt) or wake-word (wake)",
+    )
+    poc_parser.add_argument(
+        "--wake-word",
+        default="Panther",
+        help="Wake word required in wake mode (safety stop keywords always bypass)",
+    )
+    poc_parser.add_argument(
+        "--audio-device",
+        default=voice_defaults.input_device,
+        help="Microphone device name substring (e.g. 'Studio Display') or numeric index",
+    )
+    poc_parser.add_argument(
+        "--duration",
+        type=float,
+        default=4.0,
+        help="Audio capture window in seconds",
+    )
+    poc_parser.add_argument(
+        "--camera-device",
+        default=str(vision_defaults.camera_device),
+        help="Camera device index (e.g. '0') or name substring (e.g. 'Studio Display')",
+    )
+    poc_parser.add_argument(
+        "--sim-vision",
+        action="store_true",
+        help="Use built-in zero-dependency simulated camera and object detections",
+    )
+    poc_parser.add_argument(
+        "--vlm",
+        action=argparse.BooleanOptionalAction,
+        default=vision_defaults.vlm_enabled,
+        help="Enable or disable optional on-demand VLM scene descriptions",
+    )
+    poc_parser.add_argument(
+        "--vlm-model",
+        default=vision_defaults.vlm_model,
+        help="Local VLM model name for on-demand scene description",
+    )
+    poc_parser.add_argument(
+        "--stt-backend",
+        choices=["mlx_whisper", "whisper_cpp", "auto"],
+        default=voice_defaults.stt_backend,
+        help="Local speech-to-text backend",
+    )
+    poc_parser.add_argument(
+        "--stt-model",
+        default=voice_defaults.stt_model,
+        help="STT model identifier or local path",
+    )
+    poc_parser.add_argument(
+        "--whisper-cpp-binary",
+        default="whisper-cli",
+        help="Path or name of the whisper.cpp CLI binary",
+    )
+    poc_parser.add_argument(
+        "--whisper-cpp-model",
+        default=None,
+        help="Local GGML/GGUF model path for whisper.cpp",
+    )
+    poc_parser.add_argument(
+        "--tts-backend",
+        choices=["say", "kokoro", "piper", "null"],
+        default=voice_defaults.tts_backend,
+        help="Local text-to-speech backend",
+    )
+    poc_parser.add_argument(
+        "--tts-voice",
+        default=voice_defaults.tts_voice,
+        help="Voice name (say/kokoro) or model path (piper)",
+    )
+    poc_parser.add_argument(
+        "--piper-binary",
+        default="piper",
+        help="Path or name of the Piper CLI binary",
+    )
+    poc_parser.add_argument(
+        "--piper-model",
+        default=None,
+        help="Local ONNX model path for Piper",
+    )
+    poc_parser.add_argument("--host", default="127.0.0.1", help="Dashboard HTTP bind host")
+    poc_parser.add_argument("--port", type=int, default=8765, help="Dashboard HTTP bind port")
+    poc_parser.add_argument(
+        "--no-dashboard",
+        action="store_true",
+        help="Disable the local HTTP dashboard and 2D visualizer server",
+    )
+    poc_parser.add_argument(
+        "--nav-tick-hz",
+        type=float,
+        default=10.0,
+        help="Background simulated navigation control loop rate in Hz",
+    )
+    poc_parser.add_argument("--offline", action="store_true", help="Disable cloud-enhanced phrase mapping")
+    poc_parser.add_argument("--db", default="pantherx_brain.db", help="SQLite path for memory/event storage")
+    poc_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
+    _add_llm_arguments(poc_parser)
+
     return parser
 
 
@@ -226,6 +335,39 @@ def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
     )
 
 
+def _parse_camera_device(value: str | int) -> str | int:
+    if isinstance(value, int):
+        return value
+    stripped = value.strip()
+    if stripped.isdigit():
+        return int(stripped)
+    return stripped
+
+
+def build_poc_config_from_args(args: argparse.Namespace) -> BrainConfig:
+    voice_cfg = VoiceConfig(
+        input_device=args.audio_device,
+        wake_mode=_normalize_wake_mode(args.mode),
+        stt_backend=args.stt_backend,
+        stt_model=args.stt_model,
+        tts_backend=args.tts_backend,
+        tts_voice=args.tts_voice,
+    )
+    vision_cfg = VisionConfig(
+        camera_device=_parse_camera_device(args.camera_device),
+        vlm_enabled=bool(args.vlm),
+        vlm_model=args.vlm_model,
+    )
+    return BrainConfig(
+        robot_name=args.wake_word,
+        cloud_available=not args.offline,
+        database_path=Path(args.db),
+        voice=voice_cfg,
+        vision=vision_cfg,
+        llm=build_llm_config_from_args(args),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -253,6 +395,22 @@ def main(argv: list[str] | None = None) -> int:
             piper_model=args.piper_model,
         )
         return run_voice(brain, capture, stt, tts, max_turns=args.max_turns)
+    if args.command == "poc":
+        config = build_poc_config_from_args(args)
+        return run_poc(
+            config=config,
+            sim_vision=bool(args.sim_vision),
+            enable_dashboard=not bool(args.no_dashboard),
+            dashboard_host=args.host,
+            dashboard_port=args.port,
+            nav_tick_hz=args.nav_tick_hz,
+            audio_duration_seconds=args.duration,
+            whisper_cpp_binary=args.whisper_cpp_binary,
+            whisper_cpp_model=args.whisper_cpp_model,
+            piper_binary=args.piper_binary,
+            piper_model=args.piper_model,
+            max_turns=args.max_turns,
+        )
     return 1
 
 

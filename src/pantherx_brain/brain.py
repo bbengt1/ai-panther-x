@@ -525,6 +525,27 @@ class BrainService:
                     RobotCommand(CommandName.GO_TO_WAYPOINT, value=target, requested_by=requested_by),
                     f"navigating to {target}",
                 )
+            for prefix in (
+                "go to the ",
+                "go to a ",
+                "go to an ",
+                "go to ",
+                "navigate to the ",
+                "navigate to a ",
+                "navigate to an ",
+                "navigate to ",
+            ):
+                if normalized.startswith(prefix):
+                    target = normalized[len(prefix) :].strip()
+                    if target:
+                        return PlannedAction(
+                            RobotCommand(
+                                CommandName.GO_TO_WAYPOINT,
+                                value=target,
+                                requested_by=requested_by,
+                            ),
+                            f"navigating to {target}",
+                        )
             if "introduce yourself" in normalized:
                 text = "I am Panther X, your simulation-first companion robot."
                 return PlannedAction(

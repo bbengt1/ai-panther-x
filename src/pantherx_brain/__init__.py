@@ -12,6 +12,13 @@ from .llm import (
     PlannerError,
     create_planner,
 )
+from .poc import (
+    PoCRuntime,
+    SimulatedCameraSource,
+    SimulatedObjectDetector,
+    default_sim_detections,
+    run_poc,
+)
 
 __all__ = [
     "BrainConfig",
@@ -23,5 +30,10 @@ __all__ = [
     "PlannerContext",
     "PlannerDecision",
     "PlannerError",
+    "PoCRuntime",
+    "SimulatedCameraSource",
+    "SimulatedObjectDetector",
     "create_planner",
+    "default_sim_detections",
+    "run_poc",
 ]
