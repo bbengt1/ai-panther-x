@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import asdict
 import html
 import json
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .brain import BrainService
@@ -10,7 +10,7 @@ from .brain import BrainService
 
 def make_handler(brain: BrainService) -> type[BaseHTTPRequestHandler]:
     class DashboardHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if self.path == "/api/state":
                 latest_state = brain.memory.latest_event("state")
                 self._send_json(
@@ -33,7 +33,7 @@ def make_handler(brain: BrainService) -> type[BaseHTTPRequestHandler]:
             self.send_response(404)
             self.end_headers()
 
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+        def log_message(self, format: str, *args: object) -> None:
             return
 
         def _render_index(self, state: dict, events) -> str:
