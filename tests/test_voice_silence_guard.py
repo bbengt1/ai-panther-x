@@ -16,6 +16,7 @@ from pantherx_brain.voice import (
     RecordingTTS,
     ScriptedAudioCapture,
     VoiceLoop,
+    compute_pcm16_peak_rms,
     compute_pcm16_rms,
     create_stt,
     is_silent_audio,
@@ -76,7 +77,7 @@ def test_is_silent_audio_threshold_behavior() -> None:
 
 def test_voice_config_silence_and_language_defaults() -> None:
     cfg = VoiceConfig()
-    assert cfg.silence_rms_threshold == 0.008
+    assert cfg.silence_rms_threshold == 0.002
     assert cfg.stt_language == "en"
     stt = create_stt(VoiceConfig(stt_backend="mlx_whisper", stt_language="en"))
     assert isinstance(stt, MlxWhisperSTT)
@@ -146,7 +147,7 @@ def test_mlx_whisper_passes_language_and_decoding_guards() -> None:
     assert stt.transcribe(AudioFrame(pcm_bytes=_tone(3000))) == "Panther, stand"
     assert seen["language"] == "en"
     assert seen["condition_on_previous_text"] is False
-    assert seen["no_speech_threshold"] == 0.6
+    assert seen["no_speech_threshold"] == 0.85
     assert seen["path_or_hf_repo"] == "mlx-community/whisper-small-mlx"
 
 
@@ -175,7 +176,7 @@ def test_mlx_whisper_language_none_allows_auto_detect() -> None:
         [{"no_speech_prob": 0.91, "compression_ratio": 1.0}],
         [{"no_speech_prob": 0.1, "compression_ratio": 2.9}],
         [
-            {"no_speech_prob": 0.75, "compression_ratio": 1.1},
+            {"no_speech_prob": 0.9, "compression_ratio": 1.1},
             {"no_speech_prob": 0.2, "compression_ratio": 2.5},
         ],
     ],
@@ -279,3 +280,153 @@ def test_voice_silence_helpers_import_without_numpy() -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+# --- peak-chunk RMS gate (PR #13 regression) --------------------------------
+
+
+def _window_with_burst(
+    *,
+    burst_amplitude: int,
+    burst_seconds: float,
+    window_seconds: float = 4.0,
+    sample_rate: int = 16000,
+    floor_amplitude: int = 0,
+) -> bytes:
+    total = int(window_seconds * sample_rate)
+    burst = int(burst_seconds * sample_rate)
+    start = (total - burst) // 2
+    samples: list[int] = []
+    for i in range(total):
+        amplitude = burst_amplitude if start <= i < start + burst else floor_amplitude
+        samples.append(amplitude if i % 2 == 0 else -amplitude)
+    return _pcm16(samples)
+
+
+def test_short_burst_in_long_silent_window_passes_peak_gate() -> None:
+    # Quiet 0.2 s burst (~0.004 RMS) surrounded by silence in a 4 s window.
+    pcm = _window_with_burst(burst_amplitude=131, burst_seconds=0.2)
+    whole = compute_pcm16_rms(pcm)
+    peak = compute_pcm16_peak_rms(pcm, sample_rate=16000, chunk_ms=100)
+    assert whole < 0.002, whole
+    assert peak > 0.002, peak
+    assert is_silent_audio(pcm, threshold=0.002, sample_rate=16000) is False
+    assert is_silent_audio(AudioFrame(pcm_bytes=pcm), threshold=0.002) is False
+
+
+def test_peak_rms_falls_back_to_whole_buffer_when_shorter_than_chunk() -> None:
+    pcm = _tone(3000, count=400)  # 25 ms at 16 kHz, shorter than a 100 ms chunk
+    assert compute_pcm16_peak_rms(pcm) == pytest.approx(compute_pcm16_rms(pcm))
+    assert compute_pcm16_peak_rms(b"") == 0.0
+    assert compute_pcm16_peak_rms(b"\x01") == 0.0
+
+
+def test_quiet_desk_speech_passes_default_threshold_but_floor_noise_is_gated() -> None:
+    quiet_speech = AudioFrame(pcm_bytes=_tone(131))  # ~0.004
+    floor_noise = AudioFrame(pcm_bytes=_tone(40))  # ~0.0012
+    assert 0.003 < compute_pcm16_rms(quiet_speech.pcm_bytes) < 0.005
+    assert compute_pcm16_rms(floor_noise.pcm_bytes) < 0.002
+    assert is_silent_audio(quiet_speech) is False
+    assert is_silent_audio(floor_noise) is True
+    assert is_silent_audio(AudioFrame(pcm_bytes=b"\x00\x00" * 64000)) is True
+
+
+def test_voice_loop_sends_short_quiet_burst_to_stt(tmp_path: Path) -> None:
+    brain, _ = build_brain(database_path=tmp_path / "burst.db")
+    stt = _CountingSTT("stop")
+    pcm = _window_with_burst(burst_amplitude=131, burst_seconds=0.3)
+    loop = VoiceLoop(
+        brain=brain,
+        capture=ScriptedAudioCapture([AudioFrame(pcm_bytes=pcm)]),
+        stt=stt,
+        tts=RecordingTTS(),
+    )
+    turn = loop.run_once()
+    assert stt.calls == 1
+    assert turn.transcript == "stop"
+
+
+def test_mlx_whisper_no_speech_prob_0_7_passes_and_0_9_is_filtered() -> None:
+    def fake_07(path: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "text": "Panther, what do you see?",
+            "segments": [{"no_speech_prob": 0.7, "compression_ratio": 1.2}],
+        }
+
+    def fake_09(path: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "text": "Thank you.",
+            "segments": [{"no_speech_prob": 0.9, "compression_ratio": 1.2}],
+        }
+
+    frame = AudioFrame(pcm_bytes=_tone(3000))
+    assert _mlx_with(fake_07).transcribe(frame) == "Panther, what do you see?"
+    assert _mlx_with(fake_09).transcribe(frame) == ""
+
+
+def test_cli_silence_threshold_and_debug_audio_flags() -> None:
+    from pantherx_brain.cli import build_parser, build_poc_config_from_args, build_voice_config_from_args
+
+    parser = build_parser()
+    for command in ("poc", "voice"):
+        default_args = parser.parse_args([command])
+        assert default_args.silence_threshold is None
+        assert default_args.debug_audio is False
+        builder = build_poc_config_from_args if command == "poc" else build_voice_config_from_args
+        assert builder(default_args).voice.silence_rms_threshold == 0.002
+
+        zero_args = parser.parse_args([command, "--silence-threshold", "0", "--debug-audio"])
+        assert zero_args.silence_threshold == 0.0
+        assert zero_args.debug_audio is True
+        assert builder(zero_args).voice.silence_rms_threshold == 0.0
+
+
+def test_cli_silence_threshold_zero_disables_gating_and_debug_audio_prints(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pantherx_brain.cli import build_parser, build_voice_config_from_args, run_voice
+    from pantherx_brain.config import BrainConfig
+
+    parser = build_parser()
+    args = parser.parse_args(["voice", "--silence-threshold", "0", "--debug-audio"])
+    config = build_voice_config_from_args(args)
+    config = BrainConfig(
+        database_path=tmp_path / "cli-gate.db",
+        voice=config.voice,
+    )
+    brain, _ = build_brain(config=config)
+    stt = _CountingSTT("Panther, stand")
+    run_voice(
+        brain,
+        capture=ScriptedAudioCapture([AudioFrame(pcm_bytes=b"\x00\x00" * 1600)]),
+        stt=stt,
+        tts=RecordingTTS(),
+        max_turns=1,
+        debug_audio=True,
+    )
+    out = capsys.readouterr().out
+    assert stt.calls == 1
+    assert "[debug-audio]" in out
+    assert "peak_rms=" in out
+    assert "gated=no" in out
+    assert "sent_to_stt=yes" in out
+
+
+def test_debug_audio_reports_gated_frames(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    brain, _ = build_brain(database_path=tmp_path / "debug-gated.db")
+    stt = _CountingSTT("should not run")
+    loop = VoiceLoop(
+        brain=brain,
+        capture=ScriptedAudioCapture([AudioFrame(pcm_bytes=b"\x00\x00" * 1600)]),
+        stt=stt,
+        tts=RecordingTTS(),
+        debug_audio=True,
+    )
+    turn = loop.run_once()
+    out = capsys.readouterr().out
+    assert turn.ignored is True
+    assert stt.calls == 0
+    assert "[debug-audio]" in out
+    assert "peak_rms=" in out
+    assert "gated=yes" in out
+    assert "sent_to_stt=no" in out

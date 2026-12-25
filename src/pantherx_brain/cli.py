@@ -96,6 +96,23 @@ def _add_llm_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_audio_gate_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--silence-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Peak-chunk RMS silence gate applied before STT "
+            f"(default: {VoiceConfig().silence_rms_threshold}). Pass 0 to disable the gate."
+        ),
+    )
+    parser.add_argument(
+        "--debug-audio",
+        action="store_true",
+        help="Print each captured frame's peak RMS and whether it was gated or sent to STT",
+    )
+
+
 def build_llm_config_from_args(args: argparse.Namespace) -> LLMConfig:
     return LLMConfig(
         enabled=bool(args.llm),
@@ -188,6 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     voice_parser.add_argument("--offline", action="store_true", help="Disable cloud-enhanced phrase mapping")
     voice_parser.add_argument("--db", default="pantherx_brain.db", help="SQLite path for memory/event storage")
     voice_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
+    _add_audio_gate_arguments(voice_parser)
     _add_llm_arguments(voice_parser)
 
     vision_defaults = VisionConfig()
@@ -296,6 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     poc_parser.add_argument("--offline", action="store_true", help="Disable cloud-enhanced phrase mapping")
     poc_parser.add_argument("--db", default="pantherx_brain.db", help="SQLite path for memory/event storage")
     poc_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
+    _add_audio_gate_arguments(poc_parser)
     _add_llm_arguments(poc_parser)
 
     return parser
@@ -317,6 +336,13 @@ def build_demo_config_from_args(args: argparse.Namespace) -> BrainConfig:
     )
 
 
+def _silence_threshold_from_args(args: argparse.Namespace) -> float:
+    value = getattr(args, "silence_threshold", None)
+    if value is None:
+        return VoiceConfig().silence_rms_threshold
+    return float(value)
+
+
 def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
     voice_cfg = VoiceConfig(
         input_device=args.audio_device,
@@ -325,6 +351,7 @@ def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
         stt_model=args.stt_model,
         tts_backend=args.tts_backend,
         tts_voice=args.tts_voice,
+        silence_rms_threshold=_silence_threshold_from_args(args),
     )
     return BrainConfig(
         robot_name=args.wake_word,
@@ -352,6 +379,7 @@ def build_poc_config_from_args(args: argparse.Namespace) -> BrainConfig:
         stt_model=args.stt_model,
         tts_backend=args.tts_backend,
         tts_voice=args.tts_voice,
+        silence_rms_threshold=_silence_threshold_from_args(args),
     )
     vision_cfg = VisionConfig(
         camera_device=_parse_camera_device(args.camera_device),
@@ -394,7 +422,14 @@ def main(argv: list[str] | None = None) -> int:
             piper_binary=args.piper_binary,
             piper_model=args.piper_model,
         )
-        return run_voice(brain, capture, stt, tts, max_turns=args.max_turns)
+        return run_voice(
+            brain,
+            capture,
+            stt,
+            tts,
+            max_turns=args.max_turns,
+            debug_audio=bool(args.debug_audio),
+        )
     if args.command == "poc":
         config = build_poc_config_from_args(args)
         return run_poc(
@@ -410,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
             piper_binary=args.piper_binary,
             piper_model=args.piper_model,
             max_turns=args.max_turns,
+            debug_audio=bool(args.debug_audio),
         )
     return 1
 
@@ -421,8 +457,9 @@ def run_voice(
     tts: TextToSpeech,
     *,
     max_turns: int | None = None,
+    debug_audio: bool = False,
 ) -> int:
-    loop = VoiceLoop(brain=brain, capture=capture, stt=stt, tts=tts)
+    loop = VoiceLoop(brain=brain, capture=capture, stt=stt, tts=tts, debug_audio=debug_audio)
     print(
         f"Panther X Brain voice loop "
         f"[mode={brain.config.voice.wake_mode} stt={brain.config.voice.stt_backend} "

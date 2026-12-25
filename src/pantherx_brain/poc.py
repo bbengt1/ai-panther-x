@@ -127,6 +127,7 @@ class PoCRuntime:
         whisper_cpp_model: str | None = None,
         piper_binary: str = "piper",
         piper_model: str | None = None,
+        debug_audio: bool = False,
         camera: CameraSource | None = None,
         detector: ObjectDetector | None = None,
         scene_store: SceneStateStore | None = None,
@@ -242,6 +243,7 @@ class PoCRuntime:
             capture=self.audio_capture,
             stt=self.stt,
             tts=self.tts,
+            debug_audio=debug_audio,
         )
 
         self._lifecycle_lock = Lock()
@@ -440,6 +442,7 @@ def run_poc(
     piper_model: str | None = None,
     max_turns: int | None = None,
     on_turn: Callable[[VoiceTurnResult], None] | None = None,
+    debug_audio: bool = False,
 ) -> int:
     """Launch the unified MacBook PoC runtime from the CLI or scripts."""
     runtime = PoCRuntime(
@@ -454,6 +457,7 @@ def run_poc(
         whisper_cpp_model=whisper_cpp_model,
         piper_binary=piper_binary,
         piper_model=piper_model,
+        debug_audio=debug_audio,
     )
     with runtime:
         vision_label = "sim" if sim_vision else f"camera({runtime.config.vision.camera_device})"

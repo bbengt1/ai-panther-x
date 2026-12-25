@@ -56,14 +56,57 @@ def compute_pcm16_rms(pcm_bytes: bytes) -> float:
     return min(1.0, rms)
 
 
-def is_silent_audio(audio: AudioFrame, threshold: float = 0.008) -> bool:
-    """Return True when an AudioFrame's RMS energy is below ``threshold``.
+def compute_pcm16_peak_rms(
+    pcm_bytes: bytes,
+    sample_rate: int = 16000,
+    chunk_ms: int = 100,
+) -> float:
+    """Return the maximum normalized RMS across fixed-length chunks of PCM16 audio.
 
-    A threshold of 0.0 (or negative) disables silence gating entirely.
+    Splitting the buffer into short chunks (100 ms by default) keeps a brief
+    utterance inside a multi-second capture window from being diluted by the
+    surrounding silence, which whole-window RMS would do. Buffers shorter than
+    one chunk fall back to the whole-buffer RMS. Uses only the standard library.
+    """
+    if not pcm_bytes or len(pcm_bytes) % 2 != 0:
+        return 0.0
+    if sample_rate <= 0 or chunk_ms <= 0:
+        return compute_pcm16_rms(pcm_bytes)
+    samples_per_chunk = max(1, int(sample_rate * chunk_ms / 1000))
+    bytes_per_chunk = samples_per_chunk * 2
+    if len(pcm_bytes) <= bytes_per_chunk:
+        return compute_pcm16_rms(pcm_bytes)
+    peak = 0.0
+    for start in range(0, len(pcm_bytes), bytes_per_chunk):
+        chunk = pcm_bytes[start : start + bytes_per_chunk]
+        if len(chunk) < 2:
+            continue
+        peak = max(peak, compute_pcm16_rms(chunk))
+    return peak
+
+
+def is_silent_audio(
+    audio: AudioFrame | bytes,
+    threshold: float = 0.002,
+    sample_rate: int | None = None,
+    chunk_ms: int = 100,
+) -> bool:
+    """Return True when an audio window's peak-chunk RMS energy is below ``threshold``.
+
+    ``audio`` may be an AudioFrame or raw 16-bit PCM bytes. The peak RMS over
+    ``chunk_ms`` chunks is used so short utterances are not diluted by silence.
+    When ``sample_rate`` is None, the frame's own sample rate (or 16000 for raw
+    bytes) is used. A threshold of 0.0 (or negative) disables silence gating.
     """
     if threshold <= 0.0:
         return False
-    return compute_pcm16_rms(audio.pcm_bytes) < threshold
+    if isinstance(audio, AudioFrame):
+        pcm_bytes = audio.pcm_bytes
+        rate = sample_rate if sample_rate is not None else audio.sample_rate_hz
+    else:
+        pcm_bytes = bytes(audio)
+        rate = sample_rate if sample_rate is not None else 16000
+    return compute_pcm16_peak_rms(pcm_bytes, sample_rate=rate, chunk_ms=chunk_ms) < threshold
 
 
 def resolve_input_device(
