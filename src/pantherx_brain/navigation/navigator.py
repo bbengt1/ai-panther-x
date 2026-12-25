@@ -17,6 +17,7 @@ from ..perception import (
     PerceptionProvider,
     Proximity,
     SceneState,
+    Target,
 )
 from ..safety import SafetyPolicy
 from .controller import GaitState, RobotController, SimulatedRobotController
@@ -373,17 +374,19 @@ class LocalNavigator:
                 self._current_plan = plan
                 return plan
 
+            self._active_target = target_name
+
             near_blocker = self._has_near_blocking_detection(scene, target_name)
             if near_blocker is not None:
                 self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
-                plan = NavigationPlan(target_name=target_name, waypoints=())
+                plan = NavigationPlan(target_name=target_name, waypoints=(goal,))
                 self._current_plan = plan
                 return plan
 
             route = self._plan_route(pose, goal, scene.obstacles)
             if route is None:
                 self._halt_blocked(f"path to {target_name} blocked by obstacle")
-                plan = NavigationPlan(target_name=target_name, waypoints=())
+                plan = NavigationPlan(target_name=target_name, waypoints=(goal,))
                 self._current_plan = plan
                 return plan
 
@@ -459,11 +462,15 @@ class LocalNavigator:
             self._stopped_reason = None
             target_label = f"patrol:{area}" if area else "patrol"
             self._last_action = target_label
+            self._active_target = target_label
 
             near_blocker = self._has_near_blocking_detection(scene, None)
             if near_blocker is not None:
                 self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
-                plan = NavigationPlan(target_name=target_label, waypoints=())
+                plan = NavigationPlan(
+                    target_name=target_label,
+                    waypoints=self._patrol_waypoints,
+                )
                 self._current_plan = plan
                 return plan
 
@@ -471,7 +478,10 @@ class LocalNavigator:
             route = self._plan_route(pose, first_wp, scene.obstacles)
             if route is None:
                 self._halt_blocked("patrol path blocked by obstacle")
-                plan = NavigationPlan(target_name=target_label, waypoints=())
+                plan = NavigationPlan(
+                    target_name=target_label,
+                    waypoints=self._patrol_waypoints,
+                )
                 self._current_plan = plan
                 return plan
 
@@ -689,10 +699,11 @@ class LocalNavigator:
             planned_path = tuple(self._waypoints)
             if not planned_path and self._current_plan is not None:
                 planned_path = self._current_plan.waypoints
+            obstacles, targets = self._project_scene_for_visualizer(pose, scene)
             return VisualizerSnapshot(
                 pose=pose,
-                obstacles=scene.obstacles,
-                targets=scene.targets,
+                obstacles=obstacles,
+                targets=targets,
                 planned_path=planned_path,
                 velocity=self._last_velocity,
                 detections=scene.detections,
@@ -703,3 +714,41 @@ class LocalNavigator:
                 gait_state=gait,
                 collision_detected=collision,
             )
+
+    def _project_scene_for_visualizer(
+        self,
+        pose: RobotPose,
+        scene: SceneState,
+    ) -> tuple[tuple[Obstacle, ...], tuple[Target, ...]]:
+        """Project live camera detections onto 2D map coordinates when map obstacles/targets are empty."""
+        obstacles = scene.obstacles
+        targets = scene.targets
+        if not scene.detections:
+            return obstacles, targets
+
+        needle = (self._active_target or "").strip().lower()
+        is_patrol = needle.startswith("patrol")
+        projected_obstacles: list[Obstacle] = []
+        projected_targets: list[Target] = []
+
+        for det in scene.detections:
+            angle_deg = (pose.heading_deg + _BEARING_OFFSET_DEG[det.bearing]) % 360.0
+            dist = _PROXIMITY_DISTANCE_M[det.proximity]
+            ox = round(pose.x + dist * math.cos(math.radians(angle_deg)), 3)
+            oy = round(pose.y + dist * math.sin(math.radians(angle_deg)), 3)
+            is_target = (
+                bool(needle)
+                and not is_patrol
+                and (needle in det.label.lower() or det.label.lower() in needle)
+            )
+            if is_target:
+                projected_targets.append(Target(name=det.label, x=ox, y=oy))
+            else:
+                radius = 0.25 if det.proximity == Proximity.NEAR else 0.20
+                projected_obstacles.append(Obstacle(label=det.label, x=ox, y=oy, radius=radius))
+
+        if not obstacles and projected_obstacles:
+            obstacles = tuple(projected_obstacles)
+        if not targets and projected_targets:
+            targets = tuple(projected_targets)
+        return obstacles, targets

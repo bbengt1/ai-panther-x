@@ -569,3 +569,54 @@ def test_bare_sim_adapter_keeps_legacy_discrete_pose_without_controller() -> Non
     assert res.state.pose == RobotPose(1.0, 1.0, 180.0)
     res_home = adapter.execute(RobotCommand(CommandName.RETURN_HOME))
     assert res_home.state.pose == RobotPose(0.0, 0.0, 0.0)
+
+
+def test_visualizer_projects_live_detections_and_preserves_patrol_target_when_blocked() -> None:
+    """When patrol is blocked by a live camera detection, /visualizer still shows target, path, and red obstacles."""
+    adapter = SimRobotAdapter()
+    safety = SafetyPolicy(SafetyConfig(max_velocity_mps=1.0))
+    ctrl = SimulatedRobotController(adapter=adapter, safety=safety, auto_step=False)
+    scene_store = SceneStateStore()
+    scene_store.update(
+        SceneState(
+            detections=(
+                Detection(
+                    label="person",
+                    confidence=0.93,
+                    bbox=BoundingBox(0.25, 0.1, 0.75, 0.9),
+                    bearing=Bearing.CENTER,
+                    proximity=Proximity.NEAR,
+                ),
+                Detection(
+                    label="book",
+                    confidence=0.50,
+                    bbox=BoundingBox(0.75, 0.5, 0.85, 0.65),
+                    bearing=Bearing.RIGHT,
+                    proximity=Proximity.FAR,
+                ),
+            )
+        )
+    )
+    nav = LocalNavigator(controller=ctrl, perception=scene_store, safety=safety)
+
+    nav.start_patrol()
+    assert nav.status == NavigationStatus.BLOCKED
+
+    snap = nav.snapshot()
+    assert snap.status == "blocked"
+    assert snap.active_target == "patrol"
+    assert len(snap.planned_path) == 4
+    obstacle_labels = {obs.label for obs in snap.obstacles}
+    assert obstacle_labels == {"person", "book"}
+    person_obs = next(obs for obs in snap.obstacles if obs.label == "person")
+    assert person_obs.x == pytest.approx(0.5, abs=1e-3)
+    assert person_obs.y == pytest.approx(0.0, abs=1e-3)
+
+    # When targeting a detected object, it projects as a Target (green) while blockers stay Obstacles (red).
+    nav.navigate_to("book")
+    nav_snap = nav.snapshot()
+    assert nav_snap.status == "blocked"
+    assert nav_snap.active_target == "book"
+    assert len(nav_snap.planned_path) == 1
+    assert [t.name for t in nav_snap.targets] == ["book"]
+    assert [o.label for o in nav_snap.obstacles] == ["person"]
