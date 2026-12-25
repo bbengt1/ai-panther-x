@@ -26,6 +26,11 @@ class SimRobotAdapter(RobotAdapter):
         self._state.last_heartbeat_at = utc_now()
         self._state.updated_at = utc_now()
 
+    def sync_pose(self, pose: RobotPose) -> None:
+        """Synchronize the simulated adapter pose with a RobotController."""
+        self._state.pose = RobotPose(x=pose.x, y=pose.y, heading_deg=pose.heading_deg)
+        self._state.updated_at = utc_now()
+
     def emergency_stop(self) -> CommandResult:
         self._state.mode = RobotMode.STOPPED
         self._state.active_behavior = None

@@ -25,6 +25,9 @@ from .models import (
     ToolCall,
     ToolName,
 )
+from .navigation.controller import RobotController, SimulatedRobotController
+from .navigation.navigator import LocalNavigator, Navigator, VelocityCommand
+from .navigation.visualizer import VisualizerSnapshot
 from .perception import Bearing, NullPerceptionProvider, PerceptionProvider
 from .robot_api import RobotAdapter
 from .safety import SafetyError, SafetyPolicy
@@ -62,6 +65,8 @@ class BrainService:
         scene_store: PerceptionProvider | SceneStateStore | None = None,
         scene_describer: SceneDescriber | None = None,
         frame_provider: Callable[[], CameraFrame | None] | None = None,
+        controller: RobotController | None = None,
+        navigator: Navigator | None = None,
     ) -> None:
         self.config = config
         self.adapter = adapter
@@ -76,6 +81,13 @@ class BrainService:
         )
         self.scene_describer: SceneDescriber | None = scene_describer
         self._frame_provider = frame_provider
+        self.navigator: Navigator | None = navigator
+        if controller is not None:
+            self.controller: RobotController | None = controller
+        elif isinstance(navigator, LocalNavigator):
+            self.controller = navigator.controller
+        else:
+            self.controller = None
         self._stop_lock = threading.Lock()
         self._stop_epoch: int = 0
 
@@ -112,6 +124,68 @@ class BrainService:
         except Exception as exc:
             logger.warning("Memory logging failed during fast-path stop: %s", exc)
 
+    def _stop_navigator(self) -> None:
+        try:
+            if isinstance(self.navigator, LocalNavigator):
+                self.navigator.emergency_stop(notify_adapter=False)
+            elif self.navigator is not None:
+                self.navigator.stop()
+            elif isinstance(self.controller, SimulatedRobotController):
+                self.controller.emergency_stop(notify_adapter=False)
+            elif self.controller is not None:
+                self.controller.stop()
+        except Exception as exc:
+            logger.warning("Navigator stop failed during halt: %s", exc)
+
+    def _sync_navigation_for_command(self, command: RobotCommand) -> None:
+        if command.name == CommandName.STOP:
+            self._stop_navigator()
+            return
+        if command.name == CommandName.STAND:
+            if self.controller is not None:
+                self.controller.stand()
+            return
+        if command.name == CommandName.SIT:
+            if self.controller is not None:
+                self.controller.sit()
+            return
+        if command.name == CommandName.GO_TO_WAYPOINT and self.navigator is not None:
+            self.navigator.navigate_to(command.value or "waypoint")
+            return
+        if command.name == CommandName.RETURN_HOME and self.navigator is not None:
+            self.navigator.navigate_to(self.config.home_waypoint_name)
+            return
+        if command.name == CommandName.PATROL and isinstance(self.navigator, LocalNavigator):
+            self.navigator.start_patrol(area=command.value)
+
+    def visualizer_snapshot(self) -> VisualizerSnapshot:
+        """Return the current 2D top-down visualizer snapshot for the operator dashboard."""
+        state = self.get_state()
+        latest_response = self.memory.latest_event("response")
+        last_spoken = state.last_spoken_text or (
+            latest_response["payload"] if latest_response is not None else None
+        )
+        if isinstance(self.navigator, LocalNavigator):
+            return self.navigator.snapshot(
+                last_spoken=last_spoken,
+                last_command=state.last_command,
+            )
+        scene = self.scene_store.latest_scene()
+        return VisualizerSnapshot(
+            pose=state.pose,
+            obstacles=scene.obstacles,
+            targets=scene.targets,
+            planned_path=(),
+            velocity=VelocityCommand(),
+            detections=scene.detections,
+            status=state.mode.value,
+            active_target=state.active_behavior,
+            last_command=state.last_command,
+            last_spoken=last_spoken,
+            gait_state=state.mode.value,
+            collision_detected=False,
+        )
+
     def get_state(self) -> RobotState:
         return self.adapter.get_state()
 
@@ -133,6 +207,7 @@ class BrainService:
             fast_stop = self.fast_path.handle_if_stop(transcript)
             if fast_stop is not None:
                 self._bump_stop_epoch()
+                self._stop_navigator()
                 self._safe_log_fast_path_stop(transcript, fast_stop)
                 return BrainResponse(fast_stop.accepted, transcript, fast_stop.message, fast_stop.state)
 
@@ -212,6 +287,7 @@ class BrainService:
                 "Command aborted because emergency stop was triggered.",
             )
 
+        self._sync_navigation_for_command(planned.command)
         self.memory.log_event("command", planned.command.name.value)
         self.memory.set_task(planned.rationale)
         if planned.command.name == CommandName.SPEAK and planned.command.value:
@@ -232,6 +308,7 @@ class BrainService:
         if tool_call.name == ToolName.STOP:
             self._bump_stop_epoch()
             result = self.adapter.emergency_stop()
+            self._stop_navigator()
             self.memory.log_event("tool", ToolName.STOP.value)
             self.memory.log_event("command", CommandName.STOP.value)
             self.memory.set_task("stopping")
@@ -251,6 +328,8 @@ class BrainService:
             query = str(tool_call.arguments["object"]).strip()
             self.memory.log_event("tool", ToolName.LOOK_FOR.value)
             self.memory.set_task(f"looking for {query}")
+            if isinstance(self.navigator, LocalNavigator):
+                self.navigator.look_for(query)
             reply = self._handle_look_for(query)
             return self._respond(True, transcript, reply, tool_name=ToolName.LOOK_FOR.value)
 
@@ -329,6 +408,7 @@ class BrainService:
                 tool_name=tool_name.value,
             )
 
+        self._sync_navigation_for_command(command)
         self.memory.log_event("tool", tool_name.value)
         self.memory.log_event("command", command.name.value)
         self.memory.set_task(rationale)
@@ -483,6 +563,11 @@ class BrainService:
                 "fault_state": state.fault_state,
                 "last_command": state.last_command,
                 "active_behavior": state.active_behavior,
+                "pose": {
+                    "x": state.pose.x,
+                    "y": state.pose.y,
+                    "heading_deg": state.pose.heading_deg,
+                },
             }
         )
         self.memory.log_event("state", payload)
