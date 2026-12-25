@@ -4,6 +4,7 @@ import html
 import json
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 from .brain import BrainService
 
@@ -36,7 +37,7 @@ def make_handler(brain: BrainService) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: object) -> None:
             return
 
-        def _render_index(self, state: dict, events) -> str:
+        def _render_index(self, state: dict[str, Any], events: list[dict[str, str]]) -> str:
             event_rows = "".join(
                 f"<tr><td>{html.escape(e['created_at'])}</td><td>{html.escape(e['category'])}</td><td>{html.escape(e['payload'])}</td></tr>"
                 for e in events
@@ -136,7 +137,7 @@ def make_handler(brain: BrainService) -> type[BaseHTTPRequestHandler]:
 </html>
 """
 
-        def _send_json(self, payload: dict) -> None:
+        def _send_json(self, payload: dict[str, Any]) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()

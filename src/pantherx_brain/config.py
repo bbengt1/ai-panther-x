@@ -13,6 +13,37 @@ class SafetyConfig:
 
 
 @dataclass(slots=True)
+class VoiceConfig:
+    input_device: str | None = None
+    output_device: str | None = None
+    wake_mode: str = "push_to_talk"  # "push_to_talk" | "wake_word"
+    stt_backend: str = "mlx_whisper"  # "mlx_whisper" | "whisper_cpp"
+    stt_model: str = "mlx-community/whisper-small-mlx"
+    tts_backend: str = "say"  # "say" | "kokoro" | "piper"
+    tts_voice: str | None = None
+    sample_rate_hz: int = 16000
+
+
+@dataclass(slots=True)
+class VisionConfig:
+    camera_device: str | int = 0
+    detector_model: str = "yolo11n.pt"
+    target_fps: float = 10.0
+    min_confidence: float = 0.35
+    vlm_enabled: bool = False
+    vlm_model: str = "qwen2.5vl:3b"
+
+
+@dataclass(slots=True)
+class LLMConfig:
+    enabled: bool = False
+    backend: str = "ollama"  # "ollama" | "mlx"
+    model: str = "qwen2.5:3b"
+    base_url: str = "http://127.0.0.1:11434"
+    timeout_seconds: float = 15.0
+
+
+@dataclass(slots=True)
 class BrainConfig:
     robot_name: str = "Panther"
     cloud_available: bool = True
@@ -20,3 +51,6 @@ class BrainConfig:
     database_path: Path = field(default_factory=lambda: Path("pantherx_brain.db"))
     home_waypoint_name: str = "dock"
     safety: SafetyConfig = field(default_factory=SafetyConfig)
+    voice: VoiceConfig = field(default_factory=VoiceConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig)
