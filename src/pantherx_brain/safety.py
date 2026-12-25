@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from .config import SafetyConfig
-from .models import CommandName, RobotCommand, RobotMode, RobotState, utc_now
+from .models import CommandName, RobotCommand, RobotState, utc_now
 
 
 class SafetyError(RuntimeError):

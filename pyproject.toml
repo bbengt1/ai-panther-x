@@ -11,7 +11,27 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.8",
+  "mypy>=1.13",
+]
+voice = [
+  "numpy>=1.26",
+  "sounddevice>=0.5",
+  "mlx-whisper>=0.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+vision = [
+  "numpy>=1.26",
+  "opencv-python-headless>=4.10",
+  "ultralytics>=8.3",
+]
+llm = [
+  "httpx>=0.27",
+]
+all = [
+  "pantherx-brain[voice,vision,llm]",
+]
 
 [project.scripts]
 pantherx-brain = "pantherx_brain.cli:main"
@@ -25,3 +45,18 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+disallow_untyped_defs = true
+warn_unused_ignores = true
+ignore_missing_imports = true

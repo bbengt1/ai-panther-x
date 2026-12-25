@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
-class RobotMode(str, Enum):
+class RobotMode(StrEnum):
     IDLE = "idle"
     STANDING = "standing"
     SITTING = "sitting"
@@ -21,7 +22,7 @@ class RobotMode(str, Enum):
     MANUAL_OVERRIDE = "manual_override"
 
 
-class CommandName(str, Enum):
+class CommandName(StrEnum):
     STAND = "stand"
     SIT = "sit"
     FOLLOW_ME = "follow_me"
@@ -31,6 +32,23 @@ class CommandName(str, Enum):
     RETURN_HOME = "return_home"
     SPEAK = "speak"
     CAPTURE_SNAPSHOT = "capture_snapshot"
+
+
+class ToolName(StrEnum):
+    """Structured tools exposed to the local LLM planner (Phase 3)."""
+
+    SPEAK = "speak"
+    LOOK_FOR = "look_for"
+    NAVIGATE_TO = "navigate_to"
+    PATROL = "patrol"
+    STOP = "stop"
+    DESCRIBE_SCENE = "describe_scene"
+
+
+@dataclass(slots=True)
+class ToolCall:
+    name: ToolName
+    arguments: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

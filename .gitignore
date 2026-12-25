@@ -4,3 +4,6 @@ __pycache__/
 *.pyo
 *.db
 *.egg-info/
+.venv/
+.mypy_cache/
+.ruff_cache/
