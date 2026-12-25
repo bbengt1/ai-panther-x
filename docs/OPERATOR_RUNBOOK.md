@@ -4,7 +4,23 @@ Concise offline runbook for running the end-to-end Panther X proof-of-concept on
 
 ---
 
-## 1. Install Optional Extras
+## 1. One-Command macOS Install (Homebrew)
+
+Run the idempotent macOS setup script to install Homebrew prerequisites (`python@3.12`, `portaudio`, `ffmpeg`, `ollama`), create `.venv`, install `.[voice,vision,llm]`, start Ollama, and pre-pull `qwen2.5:3b` + `yolo11n.pt` for offline use:
+
+```bash
+./scripts/install_macos.sh
+source .venv/bin/activate
+```
+
+Useful flags:
+
+- `--with-vlm`: also pull `qwen2.5vl:3b` for on-demand `--vlm` scene descriptions.
+- `--skip-models`: install packages only without starting Ollama or downloading weights.
+- `--dev`: also install `pytest`, `ruff`, and `mypy`.
+- `--dry-run`: preview every command without changing your system.
+
+### Manual Install Alternative
 
 Create or activate a Python 3.11+ virtual environment, then install the PoC extras:
 
