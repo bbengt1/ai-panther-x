@@ -87,7 +87,7 @@ def compute_pcm16_peak_rms(
 
 def is_silent_audio(
     audio: AudioFrame | bytes,
-    threshold: float = 0.002,
+    threshold: float = 0.005,
     sample_rate: int | None = None,
     chunk_ms: int = 100,
 ) -> bool:

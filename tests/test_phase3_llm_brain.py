@@ -680,3 +680,199 @@ def test_cli_llm_flags_on_demo_and_voice() -> None:
 
     voice_disabled = build_voice_config_from_args(parser.parse_args(["voice", "--no-llm"]))
     assert voice_disabled.llm.enabled is False
+
+
+# --- qwen2.5:3b content-JSON tool calls (live trace regression) ---
+
+
+def _ollama_content_response(content: str) -> bytes:
+    payload = {
+        "model": "qwen2.5:3b",
+        "message": {"role": "assistant", "content": content},
+        "done": True,
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
+def _plan_with_content(content: str, utterance: str = "Panther, what do you see?") -> PlannerDecision:
+    planner = OllamaPlanner(
+        LLMConfig(enabled=True, backend="ollama", model="qwen2.5:3b"),
+        transport=lambda url, body, timeout: _ollama_content_response(content),
+    )
+    ctx = PlannerContext(utterance=utterance, robot_state=SimRobotAdapter().get_state())
+    return planner.plan(ctx)
+
+
+_DESCRIBE = ToolCall(name=ToolName.DESCRIBE_SCENE, arguments={})
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            '<tool_call>\n{"name": "describe_scene", "arguments": {}}\n</tool_call>',
+            _DESCRIBE,
+        ),
+        (
+            '<tool_call>{"name": "look_for", "arguments": {"object": "cup"}}</tool_call>',
+            ToolCall(name=ToolName.LOOK_FOR, arguments={"object": "cup"}),
+        ),
+        (
+            '```json\n{"name": "describe_scene", "arguments": {}}\n```',
+            _DESCRIBE,
+        ),
+        (
+            'Sure!\n```\n{"tool": "navigate_to", "args": {"target": "cup"}}\n```\n',
+            ToolCall(name=ToolName.NAVIGATE_TO, arguments={"target": "cup"}),
+        ),
+        ('{"name": "describe_scene", "arguments": {}}', _DESCRIBE),
+        ('{"tool": "patrol", "args": {"area": "living room"}}', ToolCall(name=ToolName.PATROL, arguments={"area": "living room"})),
+        (
+            '{"function": {"name": "stop", "arguments": {}}}',
+            ToolCall(name=ToolName.STOP, arguments={}),
+        ),
+        (
+            'I will check the scene. {"name": "describe_scene", "arguments": {"prompt": "What do you see?"}}',
+            ToolCall(name=ToolName.DESCRIBE_SCENE, arguments={"prompt": "What do you see?"}),
+        ),
+        (
+            '[{"name": "describe_scene", "arguments": {}}]',
+            _DESCRIBE,
+        ),
+        (
+            '<tool_call>{"name": "speak", "arguments": "{\\"text\\": \\"Hello!\\"}"}</tool_call>',
+            ToolCall(name=ToolName.SPEAK, arguments={"text": "Hello!"}),
+        ),
+    ],
+)
+def test_ollama_planner_extracts_tool_call_from_content(content: str, expected: ToolCall) -> None:
+    decision = _plan_with_content(content)
+    assert decision.tool_call == expected
+    assert decision.backend == "ollama"
+    assert decision.raw_text == content
+
+
+def test_ollama_planner_prefers_structured_tool_calls_over_content() -> None:
+    payload = {
+        "message": {
+            "role": "assistant",
+            "content": '{"name": "patrol", "arguments": {}}',
+            "tool_calls": [{"function": {"name": "describe_scene", "arguments": {}}}],
+        }
+    }
+    planner = OllamaPlanner(
+        LLMConfig(enabled=True),
+        transport=lambda url, body, timeout: json.dumps(payload).encode("utf-8"),
+    )
+    ctx = PlannerContext(utterance="what do you see", robot_state=SimRobotAdapter().get_state())
+    assert planner.plan(ctx).tool_call == _DESCRIBE
+
+
+def test_ollama_planner_empty_tool_calls_falls_back_to_content() -> None:
+    payload = {
+        "message": {
+            "role": "assistant",
+            "content": '<tool_call>{"name": "describe_scene", "arguments": {}}</tool_call>',
+            "tool_calls": [],
+        }
+    }
+    planner = OllamaPlanner(
+        LLMConfig(enabled=True),
+        transport=lambda url, body, timeout: json.dumps(payload).encode("utf-8"),
+    )
+    ctx = PlannerContext(utterance="what do you see", robot_state=SimRobotAdapter().get_state())
+    assert planner.plan(ctx).tool_call == _DESCRIBE
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<tool_call>{"name": "move_motors", "arguments": {"left": 1}}</tool_call>',
+        '```json\n{"name": "speak", "arguments": {"text": "hi", "extra": 1}}\n```',
+        '{"tool": "look_for", "args": {}}',
+        '{"name": "stop", "arguments": {"force": true}}',
+    ],
+)
+def test_ollama_planner_content_tool_calls_stay_strictly_validated(content: str) -> None:
+    with pytest.raises(InvalidToolCallError):
+        _plan_with_content(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "I see a person in the center, near the camera.",
+        "",
+        '{"unrelated": {"key": "value"}}',
+        "Here is {not json",
+    ],
+)
+def test_ollama_planner_plain_text_content_is_invalid_tool_call(content: str) -> None:
+    with pytest.raises(InvalidToolCallError, match="did not contain a valid tool call"):
+        _plan_with_content(content)
+
+
+def test_ollama_plain_text_what_do_you_see_uses_deterministic_fallback(tmp_path: Path) -> None:
+    cfg = BrainConfig(
+        database_path=tmp_path / "content-fallback.db",
+        llm=LLMConfig(enabled=True, backend="ollama"),
+    )
+    store = SceneStateStore()
+    store.update(_sample_scene())
+    adapter = _SpyAdapter()
+    brain = BrainService(
+        config=cfg,
+        adapter=adapter,
+        memory=MemoryStore(cfg.database_path),
+        planner=OllamaPlanner(
+            cfg.llm,
+            transport=lambda url, body, timeout: _ollama_content_response(
+                "I see a person and a mug."
+            ),
+        ),
+        scene_store=store,
+    )
+    response = brain.handle_utterance("Panther, what do you see?")
+    assert response.ok is True
+    assert "person" in response.spoken_response.lower()
+    assert adapter.executed == []
+
+
+def test_ollama_content_json_describe_scene_runs_tool_path(tmp_path: Path) -> None:
+    cfg = BrainConfig(
+        database_path=tmp_path / "content-tool.db",
+        llm=LLMConfig(enabled=True, backend="ollama"),
+    )
+    store = SceneStateStore()
+    store.update(_sample_scene())
+    brain = BrainService(
+        config=cfg,
+        adapter=_SpyAdapter(),
+        memory=MemoryStore(cfg.database_path),
+        planner=OllamaPlanner(
+            cfg.llm,
+            transport=lambda url, body, timeout: _ollama_content_response(
+                '<tool_call>{"name": "describe_scene", "arguments": {}}</tool_call>'
+            ),
+        ),
+        scene_store=store,
+    )
+    response = brain.handle_utterance("Panther, what do you see?")
+    assert response.ok is True
+    assert "person" in response.spoken_response.lower()
+    events = [row for row in brain.memory.recent_events()] if hasattr(brain.memory, "recent_events") else []
+    assert all("planner_invalid_tool" not in str(e) for e in events)
+
+
+def test_planner_system_prompt_has_tool_selection_guide() -> None:
+    from pantherx_brain.llm import build_planner_messages
+
+    ctx = PlannerContext(utterance="Panther, what do you see?", robot_state=SimRobotAdapter().get_state())
+    system = build_planner_messages(ctx)[0]["content"]
+    assert "describe_scene" in system
+    assert "what do you see" in system
+    assert "look_for" in system
+    assert "navigate_to" in system
+    assert "patrol" in system
+    assert "stop" in system
+    assert "speak" in system

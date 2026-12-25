@@ -77,7 +77,7 @@ def test_is_silent_audio_threshold_behavior() -> None:
 
 def test_voice_config_silence_and_language_defaults() -> None:
     cfg = VoiceConfig()
-    assert cfg.silence_rms_threshold == 0.002
+    assert cfg.silence_rms_threshold == 0.005
     assert cfg.stt_language == "en"
     stt = create_stt(VoiceConfig(stt_backend="mlx_whisper", stt_language="en"))
     assert isinstance(stt, MlxWhisperSTT)
@@ -322,19 +322,30 @@ def test_peak_rms_falls_back_to_whole_buffer_when_shorter_than_chunk() -> None:
 
 
 def test_quiet_desk_speech_passes_default_threshold_but_floor_noise_is_gated() -> None:
-    quiet_speech = AudioFrame(pcm_bytes=_tone(131))  # ~0.004
-    floor_noise = AudioFrame(pcm_bytes=_tone(40))  # ~0.0012
-    assert 0.003 < compute_pcm16_rms(quiet_speech.pcm_bytes) < 0.005
+    # Live Studio Display trace: desk bump ~0.0036 is gated at the 0.005 default,
+    # real speech (~0.014-0.028) passes, room floor ~0.001 is gated.
+    desk_bump = AudioFrame(pcm_bytes=_tone(118))  # ~0.0036
+    speech = AudioFrame(pcm_bytes=_tone(460))  # ~0.014
+    floor_noise = AudioFrame(pcm_bytes=_tone(33))  # ~0.001
+    assert 0.003 < compute_pcm16_rms(desk_bump.pcm_bytes) < 0.005
+    assert 0.012 < compute_pcm16_rms(speech.pcm_bytes) < 0.016
     assert compute_pcm16_rms(floor_noise.pcm_bytes) < 0.002
-    assert is_silent_audio(quiet_speech) is False
+    assert is_silent_audio(desk_bump) is True
+    assert is_silent_audio(speech) is False
     assert is_silent_audio(floor_noise) is True
     assert is_silent_audio(AudioFrame(pcm_bytes=b"\x00\x00" * 64000)) is True
+
+
+def test_voice_config_default_silence_threshold_is_0_005() -> None:
+    assert VoiceConfig().silence_rms_threshold == 0.005
 
 
 def test_voice_loop_sends_short_quiet_burst_to_stt(tmp_path: Path) -> None:
     brain, _ = build_brain(database_path=tmp_path / "burst.db")
     stt = _CountingSTT("stop")
-    pcm = _window_with_burst(burst_amplitude=131, burst_seconds=0.3)
+    # Short 0.3 s burst at speech level (~0.014 peak) inside a 4 s window.
+    pcm = _window_with_burst(burst_amplitude=460, burst_seconds=0.3)
+    assert compute_pcm16_rms(pcm) < VoiceConfig().silence_rms_threshold
     loop = VoiceLoop(
         brain=brain,
         capture=ScriptedAudioCapture([AudioFrame(pcm_bytes=pcm)]),
@@ -373,7 +384,7 @@ def test_cli_silence_threshold_and_debug_audio_flags() -> None:
         assert default_args.silence_threshold is None
         assert default_args.debug_audio is False
         builder = build_poc_config_from_args if command == "poc" else build_voice_config_from_args
-        assert builder(default_args).voice.silence_rms_threshold == 0.002
+        assert builder(default_args).voice.silence_rms_threshold == 0.005
 
         zero_args = parser.parse_args([command, "--silence-threshold", "0", "--debug-audio"])
         assert zero_args.silence_threshold == 0.0
@@ -430,3 +441,52 @@ def test_debug_audio_reports_gated_frames(tmp_path: Path, capsys: pytest.Capture
     assert "peak_rms=" in out
     assert "gated=yes" in out
     assert "sent_to_stt=no" in out
+
+
+# --- Whisper YouTube-caption boilerplate guard -----------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please subscribe to my channel and hit the bell icon to get notified when I upload new videos.",
+        "Thank you for watching.",
+        "Thanks for watching!",
+        "THANKS FOR WATCHING",
+        "Like and subscribe!",
+        "Subtitles by the Amara.org community",
+        "Please subscribe to my channel.",
+    ],
+)
+def test_hallucination_filter_blocks_youtube_boilerplate(text: str) -> None:
+    def fake_transcribe(path: str, **kwargs: Any) -> dict[str, Any]:
+        return {"text": text}
+
+    assert is_hallucinated_transcript(text) is True
+    assert _mlx_with(fake_transcribe).transcribe(AudioFrame(pcm_bytes=_tone(3000))) == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Panther, stop",
+        "Panther, what do you see?",
+        "Panther, thanks for watching",
+        "stop",
+        "freeze",
+        "halt",
+        "Panther, stand",
+        "Panther, patrol",
+        "go to the cup",
+        "find the person",
+        "hello",
+        "Thank you.",
+        "Thanks for watching the cup, Panther",
+    ],
+)
+def test_hallucination_filter_never_blocks_real_commands(text: str) -> None:
+    def fake_transcribe(path: str, **kwargs: Any) -> dict[str, Any]:
+        return {"text": text}
+
+    assert is_hallucinated_transcript(text) is False
+    assert _mlx_with(fake_transcribe).transcribe(AudioFrame(pcm_bytes=_tone(3000))) == text
