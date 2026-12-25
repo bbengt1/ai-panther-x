@@ -2,7 +2,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ..models import CommandName, CommandResult, RobotCommand, RobotMode, RobotPose, RobotState, utc_now
+from ..models import (
+    CommandName,
+    CommandResult,
+    RobotCommand,
+    RobotMode,
+    RobotPose,
+    RobotState,
+    utc_now,
+)
 from ..robot_api import RobotAdapter
 
 
