@@ -1,12 +1,72 @@
-from .camera import CameraFrame, CameraSource
-from .detector import ObjectDetector
-from .scene import SceneStateStore
-from .vlm import SceneDescriber
+from .camera import (
+    STUDIO_DISPLAY_CAMERA_NAME,
+    CameraError,
+    CameraFrame,
+    CameraSource,
+    FakeCameraSource,
+    OpenCVCameraSource,
+    RecordedFrameSource,
+    list_system_camera_names,
+    resolve_camera_device,
+)
+from .detector import (
+    MEDIUM_AREA_THRESHOLD,
+    NEAR_AREA_THRESHOLD,
+    DetectionBackend,
+    DetectorError,
+    ObjectDetector,
+    RawDetection,
+    UltralyticsBackend,
+    YOLO11Detector,
+    bearing_from_bbox,
+    bearing_from_center_x,
+    normalize_bbox,
+    proximity_from_area,
+    proximity_from_bbox,
+    select_inference_device,
+)
+from .scene import LiveScenePublisher, SceneStateStore
+from .vlm import (
+    DisabledSceneDescriber,
+    HttpTransport,
+    OllamaSceneDescriber,
+    SceneDescriber,
+    SceneDescriptionError,
+    create_scene_describer,
+    encode_frame_image,
+)
 
 __all__ = [
+    "MEDIUM_AREA_THRESHOLD",
+    "NEAR_AREA_THRESHOLD",
+    "STUDIO_DISPLAY_CAMERA_NAME",
+    "CameraError",
     "CameraFrame",
     "CameraSource",
+    "DetectionBackend",
+    "DetectorError",
+    "DisabledSceneDescriber",
+    "FakeCameraSource",
+    "HttpTransport",
+    "LiveScenePublisher",
     "ObjectDetector",
+    "OllamaSceneDescriber",
+    "OpenCVCameraSource",
+    "RawDetection",
+    "RecordedFrameSource",
     "SceneDescriber",
+    "SceneDescriptionError",
     "SceneStateStore",
+    "UltralyticsBackend",
+    "YOLO11Detector",
+    "bearing_from_bbox",
+    "bearing_from_center_x",
+    "create_scene_describer",
+    "encode_frame_image",
+    "list_system_camera_names",
+    "normalize_bbox",
+    "proximity_from_area",
+    "proximity_from_bbox",
+    "resolve_camera_device",
+    "select_inference_device",
 ]
