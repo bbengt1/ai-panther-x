@@ -54,6 +54,10 @@ python3 -m pytest
 - `sim-adapter`: working in-process simulation target
 - `panther-x-adapter`: stub adapter that preserves the future hardware boundary
 
+## Planning docs
+
+- [MacBook proof-of-concept architecture and phased plan](docs/POC_ARCHITECTURE.md): local voice loop, object detection, small local brain, and simulated navigation on the MacBook, plus the upgrade path in [HARDWARE.md](HARDWARE.md).
+
 ## Notes
 
 - The current MVP uses text input to simulate speech input.
