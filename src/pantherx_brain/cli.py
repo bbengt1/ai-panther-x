@@ -5,10 +5,14 @@ from pathlib import Path
 
 from .adapters.sim_adapter import SimRobotAdapter
 from .brain import BrainService
-from .config import BrainConfig, VoiceConfig
+from .config import BrainConfig, LLMConfig, VoiceConfig
 from .dashboard import run_dashboard
+from .llm import BrainPlanner
 from .memory import MemoryStore
+from .perception import PerceptionProvider
 from .safety import SafetyPolicy
+from .vision.scene import SceneStateStore
+from .vision.vlm import SceneDescriber
 from .voice import (
     AudioCapture,
     SoundDeviceAudioCapture,
@@ -26,6 +30,9 @@ def build_brain(
     database_path: Path | None = None,
     *,
     config: BrainConfig | None = None,
+    planner: BrainPlanner | None = None,
+    scene_store: PerceptionProvider | SceneStateStore | None = None,
+    scene_describer: SceneDescriber | None = None,
 ) -> tuple[BrainService, SimRobotAdapter]:
     cfg = config or BrainConfig(
         cloud_available=cloud_available,
@@ -33,8 +40,51 @@ def build_brain(
     )
     adapter = SimRobotAdapter()
     memory = MemoryStore(cfg.database_path)
-    brain = BrainService(config=cfg, adapter=adapter, memory=memory, safety=SafetyPolicy(cfg.safety))
+    brain = BrainService(
+        config=cfg,
+        adapter=adapter,
+        memory=memory,
+        safety=SafetyPolicy(cfg.safety),
+        planner=planner,
+        scene_store=scene_store,
+        scene_describer=scene_describer,
+    )
     return brain, adapter
+
+
+def _add_llm_arguments(parser: argparse.ArgumentParser) -> None:
+    llm_defaults = LLMConfig()
+    parser.add_argument(
+        "--llm",
+        action=argparse.BooleanOptionalAction,
+        default=llm_defaults.enabled,
+        help="Enable or disable the local LLM planner (default: disabled)",
+    )
+    parser.add_argument(
+        "--llm-backend",
+        choices=["ollama", "mlx"],
+        default=llm_defaults.backend,
+        help="Local LLM backend (ollama or mlx)",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default=llm_defaults.model,
+        help="Local LLM model name (e.g. qwen2.5:3b)",
+    )
+    parser.add_argument(
+        "--ollama-url",
+        default=llm_defaults.base_url,
+        help="Local Ollama HTTP base URL",
+    )
+
+
+def build_llm_config_from_args(args: argparse.Namespace) -> LLMConfig:
+    return LLMConfig(
+        enabled=bool(args.llm),
+        backend=args.llm_backend,
+        model=args.llm_model,
+        base_url=args.ollama_url,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     demo_parser = subparsers.add_parser("demo", help="Run the interactive simulation demo")
     demo_parser.add_argument("--offline", action="store_true", help="Disable cloud-enhanced phrase mapping")
     demo_parser.add_argument("--db", default="pantherx_brain.db", help="SQLite path for memory/event storage")
+    _add_llm_arguments(demo_parser)
 
     dash_parser = subparsers.add_parser("dashboard", help="Run the local operator dashboard")
     dash_parser.add_argument("--host", default="127.0.0.1")
@@ -119,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     voice_parser.add_argument("--offline", action="store_true", help="Disable cloud-enhanced phrase mapping")
     voice_parser.add_argument("--db", default="pantherx_brain.db", help="SQLite path for memory/event storage")
     voice_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
+    _add_llm_arguments(voice_parser)
 
     return parser
 
@@ -129,6 +181,14 @@ def _normalize_wake_mode(mode: str) -> str:
     if mode == "wake":
         return "wake_word"
     return mode
+
+
+def build_demo_config_from_args(args: argparse.Namespace) -> BrainConfig:
+    return BrainConfig(
+        cloud_available=not args.offline,
+        database_path=Path(args.db),
+        llm=build_llm_config_from_args(args),
+    )
 
 
 def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
@@ -145,6 +205,7 @@ def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
         cloud_available=not args.offline,
         database_path=Path(args.db),
         voice=voice_cfg,
+        llm=build_llm_config_from_args(args),
     )
 
 
@@ -153,7 +214,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "demo":
-        brain, adapter = build_brain(cloud_available=not args.offline, database_path=Path(args.db))
+        config = build_demo_config_from_args(args)
+        brain, adapter = build_brain(config=config)
         return run_demo(brain, adapter)
     if args.command == "dashboard":
         brain, _ = build_brain(database_path=Path(args.db))
@@ -189,7 +251,7 @@ def run_voice(
     print(
         f"Panther X Brain voice loop "
         f"[mode={brain.config.voice.wake_mode} stt={brain.config.voice.stt_backend} "
-        f"tts={brain.config.voice.tts_backend}]"
+        f"tts={brain.config.voice.tts_backend} llm={'on' if brain.config.llm.enabled else 'off'}]"
     )
 
     def _print_turn(turn: VoiceTurnResult) -> None:

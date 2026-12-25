@@ -41,6 +41,7 @@ class LLMConfig:
     model: str = "qwen2.5:3b"
     base_url: str = "http://127.0.0.1:11434"
     timeout_seconds: float = 15.0
+    max_tokens: int = 256
 
 
 @dataclass(slots=True)
