@@ -9,6 +9,7 @@ from .config import BrainConfig, LLMConfig, VoiceConfig
 from .dashboard import run_dashboard
 from .llm import BrainPlanner
 from .memory import MemoryStore
+from .navigation import LocalNavigator, Navigator, RobotController, SimulatedRobotController
 from .perception import PerceptionProvider
 from .safety import SafetyPolicy
 from .vision.scene import SceneStateStore
@@ -33,6 +34,8 @@ def build_brain(
     planner: BrainPlanner | None = None,
     scene_store: PerceptionProvider | SceneStateStore | None = None,
     scene_describer: SceneDescriber | None = None,
+    controller: RobotController | None = None,
+    navigator: Navigator | None = None,
 ) -> tuple[BrainService, SimRobotAdapter]:
     cfg = config or BrainConfig(
         cloud_available=cloud_available,
@@ -40,14 +43,28 @@ def build_brain(
     )
     adapter = SimRobotAdapter()
     memory = MemoryStore(cfg.database_path)
+    safety = SafetyPolicy(cfg.safety)
+    perception: PerceptionProvider = scene_store if scene_store is not None else SceneStateStore()
+    ctrl: RobotController = (
+        controller
+        if controller is not None
+        else SimulatedRobotController(adapter=adapter, safety=safety)
+    )
+    nav: Navigator = (
+        navigator
+        if navigator is not None
+        else LocalNavigator(controller=ctrl, perception=perception, safety=safety)
+    )
     brain = BrainService(
         config=cfg,
         adapter=adapter,
         memory=memory,
-        safety=SafetyPolicy(cfg.safety),
+        safety=safety,
         planner=planner,
-        scene_store=scene_store,
+        scene_store=perception,
         scene_describer=scene_describer,
+        controller=ctrl,
+        navigator=nav,
     )
     return brain, adapter
 
