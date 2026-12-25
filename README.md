@@ -12,7 +12,15 @@ Simulation-first local AI brain for Brent Bengtson's Mirror Me Black Panther X q
 
 ## MacBook PoC Quick Start
 
-Install the package (core package has zero required dependencies; add extras for live MacBook mic, camera, and local LLM):
+One-command macOS setup via Homebrew (installs `python@3.12`, `portaudio`, `ffmpeg`, `ollama`, creates `.venv`, installs `.[voice,vision,llm]`, and pre-pulls `qwen2.5:3b` + `yolo11n.pt`):
+
+```bash
+./scripts/install_macos.sh
+# Optional flags: --with-vlm (also pulls qwen2.5vl:3b), --skip-models, --dev, --dry-run
+source .venv/bin/activate
+```
+
+Or install manually into your own Python 3.11+ environment (core package has zero required dependencies; add extras for live MacBook mic, camera, and local LLM):
 
 ```bash
 python3 -m pip install -e ".[voice,vision,llm]"
