@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -230,6 +231,7 @@ class LocalNavigator:
         self._patrol_cycles_completed: int = 0
         self._replan_count: int = 0
         self._stopped_reason: str | None = None
+        self._lock = threading.RLock()
 
     @property
     def max_velocity_mps(self) -> float:
@@ -349,91 +351,93 @@ class LocalNavigator:
         goal_pose: RobotPose | None = None,
         max_steps: int = 0,
     ) -> NavigationPlan:
-        scene = self.perception.latest_scene()
-        pose = self.controller.get_pose()
-        self._stopped_reason = None
-        self._last_action = f"navigate_to:{target_name}"
+        with self._lock:
+            scene = self.perception.latest_scene()
+            pose = self.controller.get_pose()
+            self._stopped_reason = None
+            self._last_action = f"navigate_to:{target_name}"
 
-        matched_det: Detection | None = None
-        if goal_pose is not None:
-            goal = RobotPose(x=goal_pose.x, y=goal_pose.y, heading_deg=goal_pose.heading_deg)
-        else:
-            goal, matched_det = self._resolve_target_pose(target_name, scene, pose)
+            matched_det: Detection | None = None
+            if goal_pose is not None:
+                goal = RobotPose(x=goal_pose.x, y=goal_pose.y, heading_deg=goal_pose.heading_deg)
+            else:
+                goal, matched_det = self._resolve_target_pose(target_name, scene, pose)
 
-        if matched_det is not None and matched_det.proximity == Proximity.NEAR:
-            self._waypoints = []
-            self._active_target = target_name
-            self._status = NavigationStatus.ARRIVED
-            self._last_velocity = VelocityCommand()
-            self.controller.stop()
-            plan = NavigationPlan(target_name=target_name, waypoints=())
-            self._current_plan = plan
-            return plan
-
-        near_blocker = self._has_near_blocking_detection(scene, target_name)
-        if near_blocker is not None:
-            self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
-            plan = NavigationPlan(target_name=target_name, waypoints=())
-            self._current_plan = plan
-            return plan
-
-        route = self._plan_route(pose, goal, scene.obstacles)
-        if route is None:
-            self._halt_blocked(f"path to {target_name} blocked by obstacle")
-            plan = NavigationPlan(target_name=target_name, waypoints=())
-            self._current_plan = plan
-            return plan
-
-        self._waypoints = route
-        self._active_target = target_name
-        self._status = NavigationStatus.NAVIGATING
-        plan = NavigationPlan(target_name=target_name, waypoints=tuple(route))
-        self._current_plan = plan
-
-        if max_steps > 0:
-            self.run_to_completion(max_steps=max_steps)
-
-        return plan
-
-    def look_for(self, target_name: str, *, approach: bool = False) -> NavigationPlan:
-        """Locate a target in SceneState and optionally approach it."""
-        scene = self.perception.latest_scene()
-        self._last_action = f"look_for:{target_name}"
-        if approach:
-            return self.navigate_to(target_name)
-
-        det = self._match_detection(scene, target_name)
-        if det is not None:
-            self._active_target = target_name
-            if det.proximity == Proximity.NEAR:
+            if matched_det is not None and matched_det.proximity == Proximity.NEAR:
+                self._waypoints = []
+                self._active_target = target_name
                 self._status = NavigationStatus.ARRIVED
                 self._last_velocity = VelocityCommand()
                 self.controller.stop()
                 plan = NavigationPlan(target_name=target_name, waypoints=())
                 self._current_plan = plan
                 return plan
-            angular = _clamp(_BEARING_OFFSET_DEG[det.bearing], self.max_angular_dps)
-            cmd = VelocityCommand(linear_mps=0.0, angular_dps=angular)
-            self._apply_velocity(cmd, scene.obstacles, self.step_dt)
-            pose = self.controller.get_pose()
-            goal, _ = self._resolve_target_pose(target_name, scene, pose)
-            plan = NavigationPlan(target_name=target_name, waypoints=(goal,))
-            self._current_plan = plan
-            return plan
 
-        for target in scene.targets:
-            if target_name.strip().lower() in target.name.lower():
-                self._active_target = target.name
-                plan = NavigationPlan(
-                    target_name=target.name,
-                    waypoints=(RobotPose(x=target.x, y=target.y),),
-                )
+            near_blocker = self._has_near_blocking_detection(scene, target_name)
+            if near_blocker is not None:
+                self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
+                plan = NavigationPlan(target_name=target_name, waypoints=())
                 self._current_plan = plan
                 return plan
 
-        plan = NavigationPlan(target_name=target_name, waypoints=())
-        self._current_plan = plan
-        return plan
+            route = self._plan_route(pose, goal, scene.obstacles)
+            if route is None:
+                self._halt_blocked(f"path to {target_name} blocked by obstacle")
+                plan = NavigationPlan(target_name=target_name, waypoints=())
+                self._current_plan = plan
+                return plan
+
+            self._waypoints = route
+            self._active_target = target_name
+            self._status = NavigationStatus.NAVIGATING
+            plan = NavigationPlan(target_name=target_name, waypoints=tuple(route))
+            self._current_plan = plan
+
+            if max_steps > 0:
+                self.run_to_completion(max_steps=max_steps)
+
+            return plan
+
+    def look_for(self, target_name: str, *, approach: bool = False) -> NavigationPlan:
+        """Locate a target in SceneState and optionally approach it."""
+        with self._lock:
+            scene = self.perception.latest_scene()
+            self._last_action = f"look_for:{target_name}"
+            if approach:
+                return self.navigate_to(target_name)
+
+            det = self._match_detection(scene, target_name)
+            if det is not None:
+                self._active_target = target_name
+                if det.proximity == Proximity.NEAR:
+                    self._status = NavigationStatus.ARRIVED
+                    self._last_velocity = VelocityCommand()
+                    self.controller.stop()
+                    plan = NavigationPlan(target_name=target_name, waypoints=())
+                    self._current_plan = plan
+                    return plan
+                angular = _clamp(_BEARING_OFFSET_DEG[det.bearing], self.max_angular_dps)
+                cmd = VelocityCommand(linear_mps=0.0, angular_dps=angular)
+                self._apply_velocity(cmd, scene.obstacles, self.step_dt)
+                pose = self.controller.get_pose()
+                goal, _ = self._resolve_target_pose(target_name, scene, pose)
+                plan = NavigationPlan(target_name=target_name, waypoints=(goal,))
+                self._current_plan = plan
+                return plan
+
+            for target in scene.targets:
+                if target_name.strip().lower() in target.name.lower():
+                    self._active_target = target.name
+                    plan = NavigationPlan(
+                        target_name=target.name,
+                        waypoints=(RobotPose(x=target.x, y=target.y),),
+                    )
+                    self._current_plan = plan
+                    return plan
+
+            plan = NavigationPlan(target_name=target_name, waypoints=())
+            self._current_plan = plan
+            return plan
 
     def start_patrol(
         self,
@@ -442,43 +446,44 @@ class LocalNavigator:
         area: str | None = None,
     ) -> NavigationPlan:
         """Start a looping waypoint patrol with reactive obstacle avoidance."""
-        if waypoints is not None:
-            if not waypoints:
-                raise ValueError("patrol waypoints must not be empty")
-            self._patrol_waypoints = tuple(waypoints)
+        with self._lock:
+            if waypoints is not None:
+                if not waypoints:
+                    raise ValueError("patrol waypoints must not be empty")
+                self._patrol_waypoints = tuple(waypoints)
 
-        scene = self.perception.latest_scene()
-        pose = self.controller.get_pose()
-        self._patrol_index = 0
-        self._patrol_cycles_completed = 0
-        self._stopped_reason = None
-        target_label = f"patrol:{area}" if area else "patrol"
-        self._last_action = target_label
+            scene = self.perception.latest_scene()
+            pose = self.controller.get_pose()
+            self._patrol_index = 0
+            self._patrol_cycles_completed = 0
+            self._stopped_reason = None
+            target_label = f"patrol:{area}" if area else "patrol"
+            self._last_action = target_label
 
-        near_blocker = self._has_near_blocking_detection(scene, None)
-        if near_blocker is not None:
-            self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
-            plan = NavigationPlan(target_name=target_label, waypoints=())
+            near_blocker = self._has_near_blocking_detection(scene, None)
+            if near_blocker is not None:
+                self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
+                plan = NavigationPlan(target_name=target_label, waypoints=())
+                self._current_plan = plan
+                return plan
+
+            first_wp = self._patrol_waypoints[0]
+            route = self._plan_route(pose, first_wp, scene.obstacles)
+            if route is None:
+                self._halt_blocked("patrol path blocked by obstacle")
+                plan = NavigationPlan(target_name=target_label, waypoints=())
+                self._current_plan = plan
+                return plan
+
+            self._waypoints = route
+            self._active_target = target_label
+            self._status = NavigationStatus.PATROLLING
+            plan = NavigationPlan(
+                target_name=target_label,
+                waypoints=tuple(route) + self._patrol_waypoints[1:],
+            )
             self._current_plan = plan
             return plan
-
-        first_wp = self._patrol_waypoints[0]
-        route = self._plan_route(pose, first_wp, scene.obstacles)
-        if route is None:
-            self._halt_blocked("patrol path blocked by obstacle")
-            plan = NavigationPlan(target_name=target_label, waypoints=())
-            self._current_plan = plan
-            return plan
-
-        self._waypoints = route
-        self._active_target = target_label
-        self._status = NavigationStatus.PATROLLING
-        plan = NavigationPlan(
-            target_name=target_label,
-            waypoints=tuple(route) + self._patrol_waypoints[1:],
-        )
-        self._current_plan = plan
-        return plan
 
     def patrol(
         self,
@@ -523,101 +528,102 @@ class LocalNavigator:
 
     def step(self, dt: float | None = None) -> VelocityCommand:
         """Execute one closed-loop navigation and obstacle-avoidance control tick."""
-        step_dt = self.step_dt if dt is None else max(0.01, float(dt))
-        if self._status not in {NavigationStatus.NAVIGATING, NavigationStatus.PATROLLING}:
-            self._last_velocity = VelocityCommand()
-            return self._last_velocity
-
-        scene = self.perception.latest_scene()
-        pose = self.controller.get_pose()
-
-        near_blocker = self._has_near_blocking_detection(scene, self._active_target)
-        if near_blocker is not None:
-            self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
-            return VelocityCommand()
-
-        if self._status == NavigationStatus.NAVIGATING and self._active_target:
-            matched_det = self._match_detection(scene, self._active_target)
-            if matched_det is not None and matched_det.proximity == Proximity.NEAR:
-                self._waypoints = []
-                self._status = NavigationStatus.ARRIVED
+        with self._lock:
+            step_dt = self.step_dt if dt is None else max(0.01, float(dt))
+            if self._status not in {NavigationStatus.NAVIGATING, NavigationStatus.PATROLLING}:
                 self._last_velocity = VelocityCommand()
-                self.controller.stop()
+                return self._last_velocity
+
+            scene = self.perception.latest_scene()
+            pose = self.controller.get_pose()
+
+            near_blocker = self._has_near_blocking_detection(scene, self._active_target)
+            if near_blocker is not None:
+                self._halt_blocked(f"near obstacle ahead: {near_blocker.label}")
                 return VelocityCommand()
 
-        while self._waypoints:
-            next_wp = self._waypoints[0]
-            if math.hypot(next_wp.x - pose.x, next_wp.y - pose.y) <= self.arrival_tolerance_m:
-                self._waypoints.pop(0)
-            else:
-                break
-
-        if not self._waypoints:
-            if self._status == NavigationStatus.PATROLLING and self._patrol_waypoints:
-                self._patrol_index = (self._patrol_index + 1) % len(self._patrol_waypoints)
-                if self._patrol_index == 0:
-                    self._patrol_cycles_completed += 1
-                next_patrol_wp = self._patrol_waypoints[self._patrol_index]
-                route = self._plan_route(pose, next_patrol_wp, scene.obstacles)
-                if route is None:
-                    self._halt_blocked("patrol waypoint blocked by obstacle")
+            if self._status == NavigationStatus.NAVIGATING and self._active_target:
+                matched_det = self._match_detection(scene, self._active_target)
+                if matched_det is not None and matched_det.proximity == Proximity.NEAR:
+                    self._waypoints = []
+                    self._status = NavigationStatus.ARRIVED
+                    self._last_velocity = VelocityCommand()
+                    self.controller.stop()
                     return VelocityCommand()
-                self._waypoints = route
+
+            while self._waypoints:
+                next_wp = self._waypoints[0]
+                if math.hypot(next_wp.x - pose.x, next_wp.y - pose.y) <= self.arrival_tolerance_m:
+                    self._waypoints.pop(0)
+                else:
+                    break
+
+            if not self._waypoints:
+                if self._status == NavigationStatus.PATROLLING and self._patrol_waypoints:
+                    self._patrol_index = (self._patrol_index + 1) % len(self._patrol_waypoints)
+                    if self._patrol_index == 0:
+                        self._patrol_cycles_completed += 1
+                    next_patrol_wp = self._patrol_waypoints[self._patrol_index]
+                    route = self._plan_route(pose, next_patrol_wp, scene.obstacles)
+                    if route is None:
+                        self._halt_blocked("patrol waypoint blocked by obstacle")
+                        return VelocityCommand()
+                    self._waypoints = route
+                    self._current_plan = NavigationPlan(
+                        target_name=self._active_target or "patrol",
+                        waypoints=tuple(self._waypoints),
+                    )
+                else:
+                    self._status = NavigationStatus.ARRIVED
+                    self._last_velocity = VelocityCommand()
+                    self.controller.stop()
+                    return VelocityCommand()
+
+            target_wp = self._waypoints[0]
+            blocker = _find_blocking_obstacle(pose, target_wp, scene.obstacles, self.obstacle_clearance_m)
+            if blocker is not None:
+                detour = _compute_detour_waypoint(
+                    pose,
+                    target_wp,
+                    blocker,
+                    scene.obstacles,
+                    self.obstacle_clearance_m,
+                )
+                if detour is None:
+                    self._halt_blocked(f"blocked by obstacle: {blocker.label}")
+                    return VelocityCommand()
+                self._waypoints.insert(0, detour)
+                self._replan_count += 1
                 self._current_plan = NavigationPlan(
-                    target_name=self._active_target or "patrol",
+                    target_name=self._active_target or "target",
                     waypoints=tuple(self._waypoints),
                 )
+                target_wp = detour
+
+            dx = target_wp.x - pose.x
+            dy = target_wp.y - pose.y
+            distance = math.hypot(dx, dy)
+            desired_heading = math.degrees(math.atan2(dy, dx)) % 360.0
+            heading_err = _angle_diff_deg(desired_heading, pose.heading_deg)
+
+            angular_dps = _clamp(heading_err * 2.5, self.max_angular_dps)
+            if abs(heading_err) > 40.0:
+                linear_mps = 0.0
             else:
-                self._status = NavigationStatus.ARRIVED
-                self._last_velocity = VelocityCommand()
-                self.controller.stop()
+                alignment = max(0.2, math.cos(math.radians(heading_err)))
+                approach_speed = min(self.cruise_velocity_mps, distance / max(step_dt, 0.35))
+                linear_mps = _clamp(approach_speed * alignment, self.max_velocity_mps)
+
+            cmd = VelocityCommand(linear_mps=linear_mps, angular_dps=angular_dps)
+            applied = self._apply_velocity(cmd, scene.obstacles, step_dt)
+
+            if isinstance(self.controller, SimulatedRobotController) and self.controller.collision_detected:
+                self._halt_blocked(
+                    f"collision with {self.controller.last_collision_label or 'obstacle'}"
+                )
                 return VelocityCommand()
 
-        target_wp = self._waypoints[0]
-        blocker = _find_blocking_obstacle(pose, target_wp, scene.obstacles, self.obstacle_clearance_m)
-        if blocker is not None:
-            detour = _compute_detour_waypoint(
-                pose,
-                target_wp,
-                blocker,
-                scene.obstacles,
-                self.obstacle_clearance_m,
-            )
-            if detour is None:
-                self._halt_blocked(f"blocked by obstacle: {blocker.label}")
-                return VelocityCommand()
-            self._waypoints.insert(0, detour)
-            self._replan_count += 1
-            self._current_plan = NavigationPlan(
-                target_name=self._active_target or "target",
-                waypoints=tuple(self._waypoints),
-            )
-            target_wp = detour
-
-        dx = target_wp.x - pose.x
-        dy = target_wp.y - pose.y
-        distance = math.hypot(dx, dy)
-        desired_heading = math.degrees(math.atan2(dy, dx)) % 360.0
-        heading_err = _angle_diff_deg(desired_heading, pose.heading_deg)
-
-        angular_dps = _clamp(heading_err * 2.5, self.max_angular_dps)
-        if abs(heading_err) > 40.0:
-            linear_mps = 0.0
-        else:
-            alignment = max(0.2, math.cos(math.radians(heading_err)))
-            approach_speed = min(self.cruise_velocity_mps, distance / max(step_dt, 0.35))
-            linear_mps = _clamp(approach_speed * alignment, self.max_velocity_mps)
-
-        cmd = VelocityCommand(linear_mps=linear_mps, angular_dps=angular_dps)
-        applied = self._apply_velocity(cmd, scene.obstacles, step_dt)
-
-        if isinstance(self.controller, SimulatedRobotController) and self.controller.collision_detected:
-            self._halt_blocked(
-                f"collision with {self.controller.last_collision_label or 'obstacle'}"
-            )
-            return VelocityCommand()
-
-        return applied
+            return applied
 
     def run_to_completion(
         self,
@@ -633,28 +639,30 @@ class LocalNavigator:
         return self._status
 
     def stop(self) -> None:
-        self._status = NavigationStatus.STOPPED
-        self._active_target = None
-        self._waypoints = []
-        self._current_plan = None
-        self._last_velocity = VelocityCommand()
-        self._last_action = "stop"
-        self._stopped_reason = "stop requested"
-        self.controller.stop()
+        with self._lock:
+            self._status = NavigationStatus.STOPPED
+            self._active_target = None
+            self._waypoints = []
+            self._current_plan = None
+            self._last_velocity = VelocityCommand()
+            self._last_action = "stop"
+            self._stopped_reason = "stop requested"
+            self.controller.stop()
 
     def emergency_stop(self, *, notify_adapter: bool = True) -> None:
         """Immediately halt navigation, clear active plan, and trigger controller e-stop."""
-        self._status = NavigationStatus.STOPPED
-        self._active_target = None
-        self._waypoints = []
-        self._current_plan = None
-        self._last_velocity = VelocityCommand()
-        self._last_action = "emergency_stop"
-        self._stopped_reason = "emergency stop"
-        if isinstance(self.controller, SimulatedRobotController):
-            self.controller.emergency_stop(notify_adapter=notify_adapter)
-        else:
-            self.controller.stop()
+        with self._lock:
+            self._status = NavigationStatus.STOPPED
+            self._active_target = None
+            self._waypoints = []
+            self._current_plan = None
+            self._last_velocity = VelocityCommand()
+            self._last_action = "emergency_stop"
+            self._stopped_reason = "emergency stop"
+            if isinstance(self.controller, SimulatedRobotController):
+                self.controller.emergency_stop(notify_adapter=notify_adapter)
+            else:
+                self.controller.stop()
 
     def snapshot(
         self,
@@ -663,34 +671,35 @@ class LocalNavigator:
         last_command: str | None = None,
     ) -> VisualizerSnapshot:
         """Build a 2D VisualizerSnapshot reflecting current pose, scene, and plan."""
-        from .visualizer import VisualizerSnapshot
+        with self._lock:
+            from .visualizer import VisualizerSnapshot
 
-        scene = self.perception.latest_scene()
-        pose = self.controller.get_pose()
-        gait = (
-            self.controller.gait_state.value
-            if isinstance(self.controller, SimulatedRobotController)
-            else GaitState.STANDING.value
-        )
-        collision = (
-            self.controller.collision_detected
-            if isinstance(self.controller, SimulatedRobotController)
-            else False
-        )
-        planned_path = tuple(self._waypoints)
-        if not planned_path and self._current_plan is not None:
-            planned_path = self._current_plan.waypoints
-        return VisualizerSnapshot(
-            pose=pose,
-            obstacles=scene.obstacles,
-            targets=scene.targets,
-            planned_path=planned_path,
-            velocity=self._last_velocity,
-            detections=scene.detections,
-            status=self._status.value,
-            active_target=self._active_target,
-            last_command=last_command or self._last_action,
-            last_spoken=last_spoken,
-            gait_state=gait,
-            collision_detected=collision,
-        )
+            scene = self.perception.latest_scene()
+            pose = self.controller.get_pose()
+            gait = (
+                self.controller.gait_state.value
+                if isinstance(self.controller, SimulatedRobotController)
+                else GaitState.STANDING.value
+            )
+            collision = (
+                self.controller.collision_detected
+                if isinstance(self.controller, SimulatedRobotController)
+                else False
+            )
+            planned_path = tuple(self._waypoints)
+            if not planned_path and self._current_plan is not None:
+                planned_path = self._current_plan.waypoints
+            return VisualizerSnapshot(
+                pose=pose,
+                obstacles=scene.obstacles,
+                targets=scene.targets,
+                planned_path=planned_path,
+                velocity=self._last_velocity,
+                detections=scene.detections,
+                status=self._status.value,
+                active_target=self._active_target,
+                last_command=last_command or self._last_action,
+                last_spoken=last_spoken,
+                gait_state=gait,
+                collision_detected=collision,
+            )
