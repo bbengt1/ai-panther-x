@@ -38,7 +38,7 @@ class _ScriptedAudioCapture:
             raise StopIteration
         self._remaining -= 1
         self.captures += 1
-        return AudioFrame(pcm_bytes=b"\x00\x00" * 160, sample_rate_hz=16000)
+        return AudioFrame(pcm_bytes=b"\x00\x01\x02\x03" * 80, sample_rate_hz=16000)
 
 
 class _ScriptedSTT:
