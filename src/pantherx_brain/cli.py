@@ -5,21 +5,39 @@ from pathlib import Path
 
 from .adapters.sim_adapter import SimRobotAdapter
 from .brain import BrainService
-from .config import BrainConfig
+from .config import BrainConfig, VoiceConfig
 from .dashboard import run_dashboard
 from .memory import MemoryStore
 from .safety import SafetyPolicy
+from .voice import (
+    AudioCapture,
+    SoundDeviceAudioCapture,
+    SpeechToText,
+    TextToSpeech,
+    VoiceLoop,
+    VoiceTurnResult,
+    create_stt,
+    create_tts,
+)
 
 
-def build_brain(cloud_available: bool = True, database_path: Path | None = None) -> tuple[BrainService, SimRobotAdapter]:
-    config = BrainConfig(cloud_available=cloud_available, database_path=database_path or Path("pantherx_brain.db"))
+def build_brain(
+    cloud_available: bool = True,
+    database_path: Path | None = None,
+    *,
+    config: BrainConfig | None = None,
+) -> tuple[BrainService, SimRobotAdapter]:
+    cfg = config or BrainConfig(
+        cloud_available=cloud_available,
+        database_path=database_path or Path("pantherx_brain.db"),
+    )
     adapter = SimRobotAdapter()
-    memory = MemoryStore(config.database_path)
-    brain = BrainService(config=config, adapter=adapter, memory=memory, safety=SafetyPolicy(config.safety))
+    memory = MemoryStore(cfg.database_path)
+    brain = BrainService(config=cfg, adapter=adapter, memory=memory, safety=SafetyPolicy(cfg.safety))
     return brain, adapter
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Panther X Brain MVP")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -32,6 +50,106 @@ def main(argv: list[str] | None = None) -> int:
     dash_parser.add_argument("--port", type=int, default=8765)
     dash_parser.add_argument("--db", default="pantherx_brain.db")
 
+    voice_defaults = VoiceConfig()
+    voice_parser = subparsers.add_parser("voice", help="Run the local microphone voice loop")
+    voice_parser.add_argument(
+        "--mode",
+        choices=["ptt", "wake", "push_to_talk", "wake_word"],
+        default="ptt",
+        help="Voice trigger mode: push-to-talk (ptt) or wake-word (wake)",
+    )
+    voice_parser.add_argument(
+        "--wake-word",
+        default="Panther",
+        help="Wake word required in wake mode (safety stop keywords always bypass)",
+    )
+    voice_parser.add_argument(
+        "--audio-device",
+        default=voice_defaults.input_device,
+        help="Microphone device name substring (e.g. 'Studio Display') or numeric index",
+    )
+    voice_parser.add_argument(
+        "--duration",
+        type=float,
+        default=4.0,
+        help="Audio capture window in seconds",
+    )
+    voice_parser.add_argument(
+        "--stt-backend",
+        choices=["mlx_whisper", "whisper_cpp", "auto"],
+        default=voice_defaults.stt_backend,
+        help="Local speech-to-text backend",
+    )
+    voice_parser.add_argument(
+        "--stt-model",
+        default=voice_defaults.stt_model,
+        help="STT model identifier or local path",
+    )
+    voice_parser.add_argument(
+        "--whisper-cpp-binary",
+        default="whisper-cli",
+        help="Path or name of the whisper.cpp CLI binary",
+    )
+    voice_parser.add_argument(
+        "--whisper-cpp-model",
+        default=None,
+        help="Local GGML/GGUF model path for whisper.cpp",
+    )
+    voice_parser.add_argument(
+        "--tts-backend",
+        choices=["say", "kokoro", "piper", "null"],
+        default=voice_defaults.tts_backend,
+        help="Local text-to-speech backend",
+    )
+    voice_parser.add_argument(
+        "--tts-voice",
+        default=voice_defaults.tts_voice,
+        help="Voice name (say/kokoro) or model path (piper)",
+    )
+    voice_parser.add_argument(
+        "--piper-binary",
+        default="piper",
+        help="Path or name of the Piper CLI binary",
+    )
+    voice_parser.add_argument(
+        "--piper-model",
+        default=None,
+        help="Local ONNX model path for Piper",
+    )
+    voice_parser.add_argument("--offline", action="store_true", help="Disable cloud-enhanced phrase mapping")
+    voice_parser.add_argument("--db", default="pantherx_brain.db", help="SQLite path for memory/event storage")
+    voice_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
+
+    return parser
+
+
+def _normalize_wake_mode(mode: str) -> str:
+    if mode == "ptt":
+        return "push_to_talk"
+    if mode == "wake":
+        return "wake_word"
+    return mode
+
+
+def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
+    voice_cfg = VoiceConfig(
+        input_device=args.audio_device,
+        wake_mode=_normalize_wake_mode(args.mode),
+        stt_backend=args.stt_backend,
+        stt_model=args.stt_model,
+        tts_backend=args.tts_backend,
+        tts_voice=args.tts_voice,
+    )
+    return BrainConfig(
+        robot_name=args.wake_word,
+        cloud_available=not args.offline,
+        database_path=Path(args.db),
+        voice=voice_cfg,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "demo":
@@ -41,7 +159,54 @@ def main(argv: list[str] | None = None) -> int:
         brain, _ = build_brain(database_path=Path(args.db))
         run_dashboard(brain, args.host, args.port)
         return 0
+    if args.command == "voice":
+        config = build_voice_config_from_args(args)
+        brain, _adapter = build_brain(config=config)
+        capture = SoundDeviceAudioCapture(config.voice, duration_seconds=args.duration)
+        stt = create_stt(
+            config.voice,
+            whisper_cpp_binary=args.whisper_cpp_binary,
+            whisper_cpp_model=args.whisper_cpp_model,
+        )
+        tts = create_tts(
+            config.voice,
+            piper_binary=args.piper_binary,
+            piper_model=args.piper_model,
+        )
+        return run_voice(brain, capture, stt, tts, max_turns=args.max_turns)
     return 1
+
+
+def run_voice(
+    brain: BrainService,
+    capture: AudioCapture,
+    stt: SpeechToText,
+    tts: TextToSpeech,
+    *,
+    max_turns: int | None = None,
+) -> int:
+    loop = VoiceLoop(brain=brain, capture=capture, stt=stt, tts=tts)
+    print(
+        f"Panther X Brain voice loop "
+        f"[mode={brain.config.voice.wake_mode} stt={brain.config.voice.stt_backend} "
+        f"tts={brain.config.voice.tts_backend}]"
+    )
+
+    def _print_turn(turn: VoiceTurnResult) -> None:
+        if turn.ignored:
+            if turn.transcript:
+                print(f"[ignored] {turn.transcript}")
+            return
+        print(f"Heard: {turn.transcript}")
+        if turn.response is not None:
+            state = turn.response.state
+            print(turn.response.spoken_response)
+            print(
+                f"[mode={state.mode.value} battery={state.battery_percent:.1f}% "
+                f"behavior={state.active_behavior or 'none'} fault={state.fault_state or 'none'}]"
+            )
+
+    return loop.run(max_turns=max_turns, on_turn=_print_turn)
 
 
 def run_demo(brain: BrainService, adapter: SimRobotAdapter) -> int:
