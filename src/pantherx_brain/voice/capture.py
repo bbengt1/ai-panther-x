@@ -204,6 +204,7 @@ def collect_vad_utterance(
     silence_seconds: float = 0.8,
     max_seconds: float = 10.0,
     idle_timeout_seconds: float = 1.0,
+    min_speech_chunks: int = 2,
 ) -> bytes:
     """Collect one spoken utterance from a stream of fixed-length PCM16 chunks.
 
@@ -226,7 +227,9 @@ def collect_vad_utterance(
     silence_limit = _seconds_to_chunks(silence_seconds, chunk_ms)
     max_chunks = _seconds_to_chunks(max_seconds, chunk_ms)
 
+    required_speech_chunks = max(1, min_speech_chunks)
     idle_chunks = 0
+    pending_loud: list[bytes] = []
     utterance: list[bytes] | None = None
     quiet_run = 0
 
@@ -235,11 +238,18 @@ def collect_vad_utterance(
         loud = compute_pcm16_rms(chunk) >= threshold
         if utterance is None:
             if loud:
-                utterance = [*pre_roll, chunk]
-                quiet_run = 0
-                if len(utterance) >= max_chunks:
-                    break
+                pending_loud.append(chunk)
+                if len(pending_loud) >= required_speech_chunks:
+                    utterance = [*pre_roll, *pending_loud]
+                    pending_loud.clear()
+                    quiet_run = 0
+                    if len(utterance) >= max_chunks:
+                        break
                 continue
+            if pending_loud:
+                pre_roll.extend(pending_loud)
+                idle_chunks += len(pending_loud)
+                pending_loud.clear()
             pre_roll.append(chunk)
             idle_chunks += 1
             if idle_chunks >= idle_limit:
@@ -344,6 +354,7 @@ class SoundDeviceAudioCapture:
                     silence_seconds=self.config.vad_silence_seconds,
                     max_seconds=self.config.vad_max_seconds,
                     idle_timeout_seconds=self.config.vad_idle_timeout_seconds,
+                    min_speech_chunks=self.config.vad_min_speech_chunks,
                 )
         except Exception as exc:
             raise AudioCaptureError(f"Failed to capture audio from microphone: {exc}") from exc
