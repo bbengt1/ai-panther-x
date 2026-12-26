@@ -113,6 +113,26 @@ def _add_audio_gate_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_cloud_llm_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--allow-cloud-llm",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt in to optional cloud-LLM escalation for explicit/complex questions "
+            "(default: disabled; requires PANTHERX_CLOUD_LLM_API_KEY, OPENAI_API_KEY, or XAI_API_KEY; "
+            "fails closed to the local planner)"
+        ),
+    )
+
+
+def _assistant_config_from_args(args: argparse.Namespace) -> AssistantConfig:
+    return AssistantConfig(
+        expose_tools_to_planner=True,
+        allow_cloud_escalation=bool(getattr(args, "allow_cloud_llm", False)),
+    )
+
+
 def build_llm_config_from_args(args: argparse.Namespace) -> LLMConfig:
     return LLMConfig(
         enabled=bool(args.llm),
@@ -130,6 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     demo_parser.add_argument("--offline", action="store_true", help="Disable cloud-enhanced phrase mapping")
     demo_parser.add_argument("--db", default="pantherx_brain.db", help="SQLite path for memory/event storage")
     _add_llm_arguments(demo_parser)
+    _add_cloud_llm_argument(demo_parser)
 
     dash_parser = subparsers.add_parser("dashboard", help="Run the local operator dashboard")
     dash_parser.add_argument("--host", default="127.0.0.1")
@@ -207,6 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     voice_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
     _add_audio_gate_arguments(voice_parser)
     _add_llm_arguments(voice_parser)
+    _add_cloud_llm_argument(voice_parser)
 
     vision_defaults = VisionConfig()
     poc_parser = subparsers.add_parser(
@@ -316,6 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     poc_parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum voice turns to run")
     _add_audio_gate_arguments(poc_parser)
     _add_llm_arguments(poc_parser)
+    _add_cloud_llm_argument(poc_parser)
 
     return parser
 
@@ -333,7 +356,7 @@ def build_demo_config_from_args(args: argparse.Namespace) -> BrainConfig:
         cloud_available=not args.offline,
         database_path=Path(args.db),
         llm=build_llm_config_from_args(args),
-        assistant=AssistantConfig(expose_tools_to_planner=True),
+        assistant=_assistant_config_from_args(args),
     )
 
 
@@ -360,7 +383,7 @@ def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
         database_path=Path(args.db),
         voice=voice_cfg,
         llm=build_llm_config_from_args(args),
-        assistant=AssistantConfig(expose_tools_to_planner=True),
+        assistant=_assistant_config_from_args(args),
     )
 
 
@@ -395,7 +418,7 @@ def build_poc_config_from_args(args: argparse.Namespace) -> BrainConfig:
         voice=voice_cfg,
         vision=vision_cfg,
         llm=build_llm_config_from_args(args),
-        assistant=AssistantConfig(expose_tools_to_planner=True),
+        assistant=_assistant_config_from_args(args),
     )
 
 

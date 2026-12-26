@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -24,6 +25,32 @@ def _format_duration(seconds: int) -> str:
     if secs or not parts:
         parts.append(f"{secs} {'second' if secs == 1 else 'seconds'}")
     return " and ".join(parts) if len(parts) == 2 else ", ".join(parts)
+
+
+_NUMBER_WORDS = (
+    r"(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|"
+    r"forty|forty-five|fifty|sixty|ninety|half|quarter|\d+(?:\.\d+)?)"
+)
+_GENERIC_TIMER_LABEL_RE = re.compile(
+    rf"^(?:(?:a|an|the|my)\s+)?(?:{_NUMBER_WORDS}(?:\s+|-)?)?"
+    r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)?\s*(?:timer|countdown)?$",
+    re.IGNORECASE,
+)
+
+
+def _clean_timer_label(raw: str) -> str:
+    """Return a real custom timer label, or '' when the label is generic/duration-only.
+
+    Small local models sometimes echo the request as the label (e.g. 'one minute timer'),
+    which would otherwise be spoken as 'Timer for one minute timer set for 1 minute.'.
+    """
+    label = " ".join(raw.strip().strip("'\"").split())
+    if not label:
+        return ""
+    if _GENERIC_TIMER_LABEL_RE.match(label):
+        return ""
+    return label
+
 
 
 class CurrentTimeTool:
@@ -131,19 +158,21 @@ class SetTimerTool:
                 data={"error": "invalid_duration"},
             )
 
-        label = str(arguments.get("label", "")).strip() or "timer"
+        label = _clean_timer_label(str(arguments.get("label", "")))
         now = self._now_fn()
         due_at = now + timedelta(seconds=total_seconds)
         record = self._memory.create_timer_or_reminder(
             kind="timer",
-            label=label,
+            label=label or "timer",
             due_at=due_at,
         )
         duration_text = _format_duration(total_seconds)
-        if label.lower() == "timer":
+        if not label:
             spoken = f"Timer set for {duration_text}."
+        elif label.lower().endswith("timer"):
+            spoken = f"{label[0].upper()}{label[1:]} set for {duration_text}."
         else:
-            spoken = f"Timer for {label} set for {duration_text}."
+            spoken = f"{label[0].upper()}{label[1:]} timer set for {duration_text}."
         return ToolResult(
             ok=True,
             spoken=spoken,

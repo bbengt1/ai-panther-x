@@ -4,6 +4,7 @@ import importlib
 import logging
 import re
 import subprocess
+import threading
 from collections.abc import Callable
 from typing import Any, Protocol
 
@@ -48,6 +49,18 @@ class MacOSSayTTS:
         self.binary = binary
         self.timeout_seconds = timeout_seconds
         self._runner = runner
+        self._process: subprocess.Popen[str] | None = None
+        self._stop_requested = threading.Event()
+
+    def stop(self) -> None:
+        """Best-effort immediate cancellation of in-progress speech."""
+        self._stop_requested.set()
+        proc = self._process
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
     def speak(self, text: str) -> None:
         cleaned = text.strip()
@@ -60,6 +73,10 @@ class MacOSSayTTS:
             cmd.extend(["-r", str(self.rate_wpm)])
         cmd.append(cleaned)
 
+        self._stop_requested.clear()
+        if self._runner is subprocess.run:
+            self._speak_cancellable(cmd)
+            return
         try:
             completed = self._runner(
                 cmd,
@@ -76,6 +93,33 @@ class MacOSSayTTS:
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "").strip()
             raise TTSError(f"macOS say exited with code {completed.returncode}: {detail}")
+
+    def _speak_cancellable(self, cmd: list[str]) -> None:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise TTSError(f"macOS say binary {self.binary!r} is not available on this system.") from exc
+        except OSError as exc:
+            raise TTSError(f"macOS say execution failed: {exc}") from exc
+        self._process = proc
+        try:
+            _stdout, stderr = proc.communicate(timeout=self.timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            raise TTSError(f"macOS say execution failed: {exc}") from exc
+        finally:
+            self._process = None
+        if self._stop_requested.is_set():
+            return
+        if proc.returncode != 0:
+            detail = (stderr or _stdout or "").strip()
+            raise TTSError(f"macOS say exited with code {proc.returncode}: {detail}")
 
 
 class KokoroTTS:
@@ -100,6 +144,24 @@ class KokoroTTS:
         self._importer = importer
         self._fallback = fallback
         self._pipeline: Any = None
+        self._stop_requested = threading.Event()
+        self._sd: Any = None
+
+    def stop(self) -> None:
+        """Best-effort immediate cancellation of in-progress speech."""
+        self._stop_requested.set()
+        sd = self._sd
+        if sd is not None:
+            try:
+                sd.stop()
+            except Exception:
+                pass
+        fallback_stop = getattr(self._fallback, "stop", None)
+        if callable(fallback_stop):
+            try:
+                fallback_stop()
+            except Exception:
+                pass
 
     def _speak_with_fallback(self, cleaned: str, reason: Exception) -> None:
         if self._fallback is None:
@@ -109,6 +171,8 @@ class KokoroTTS:
             reason,
             type(self._fallback).__name__,
         )
+        if self._stop_requested.is_set():
+            return
         self._fallback.speak(cleaned)
 
     def speak(self, text: str) -> None:
@@ -130,13 +194,19 @@ class KokoroTTS:
             if self._pipeline is None:
                 self._pipeline = kokoro.KPipeline(lang_code=self.lang_code)
 
+            self._sd = sd
+            self._stop_requested.clear()
             chunks = split_sentences(cleaned) if self.chunk_sentences else [cleaned]
             for chunk in chunks:
+                if self._stop_requested.is_set():
+                    return
                 try:
                     stream = self._pipeline(chunk, voice=self.voice, speed=self.speed)
                 except TypeError:
                     stream = self._pipeline(chunk, voice=self.voice)
                 for _graphemes, _phonemes, audio in stream:
+                    if self._stop_requested.is_set():
+                        return
                     sd.play(audio, samplerate=self.sample_rate_hz)
                     sd.wait()
         except Exception as exc:

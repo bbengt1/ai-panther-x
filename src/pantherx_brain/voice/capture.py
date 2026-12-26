@@ -138,7 +138,11 @@ def resolve_input_device(
 
 
 def extract_wake_command(transcript: str, wake_word: str = "Panther") -> str | None:
-    """Return the command text following the wake word, or None if not addressed."""
+    """Return the command text following the wake word, or None if not addressed.
+
+    Tolerates an STT plural/possessive suffix on the wake word, e.g. "Panthers say hello."
+    or "Panther's say hello." for wake word "Panther".
+    """
     cleaned = transcript.strip()
     if not cleaned:
         return None
@@ -148,7 +152,7 @@ def extract_wake_command(transcript: str, wake_word: str = "Panther") -> str | N
         return cleaned
 
     pattern = re.compile(
-        rf"^(?:(?:hey|ok|okay)\s+)?{escaped}\b[\s,.:;!?-]*(.*)$",
+        rf"^(?:(?:hey|ok|okay)\s+)?{escaped}(?:['’]?s)?\b[\s,.:;!?-]*(.*)$",
         re.IGNORECASE,
     )
     match = pattern.match(cleaned)

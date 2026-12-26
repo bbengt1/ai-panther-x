@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -46,6 +47,14 @@ class VoiceLoop:
             wake_word=wake_word or brain.config.robot_name,
         )
         self.debug_audio = debug_audio
+        self._busy_lock = threading.Lock()
+        self._busy = False
+        self._proactive_thread: threading.Thread | None = None
+        self._proactive_cancel = threading.Event()
+        self._proactive_lock = threading.Lock()
+        register = getattr(brain, "set_proactive_preempt_callback", None)
+        if callable(register):
+            register(self.cancel_proactive_speech)
 
     def process_transcript(self, transcript: str, requested_by: str = "voice") -> VoiceTurnResult:
         cleaned = transcript.strip()
@@ -56,7 +65,15 @@ class VoiceLoop:
         if gated is None:
             return VoiceTurnResult(transcript=cleaned, ignored=True)
 
-        response = self.brain.handle_utterance(gated, requested_by=requested_by)
+        # A user turn takes priority: stop any proactive announcement before replying.
+        self.cancel_proactive_speech()
+        with self._busy_lock:
+            self._busy = True
+        try:
+            response = self.brain.handle_utterance(gated, requested_by=requested_by)
+        finally:
+            with self._busy_lock:
+                self._busy = False
         spoken: str | None = None
         if response.spoken_response.strip():
             try:
@@ -119,6 +136,88 @@ class VoiceLoop:
         )
         return self.process_transcript(transcript, requested_by=requested_by)
 
+    # -- Phase 6C proactive speech arbiter --------------------------------
+    def cancel_proactive_speech(self) -> None:
+        """Cancel proactive announcements in progress (stop preemption or a new user turn)."""
+        self._proactive_cancel.set()
+        stop = getattr(self.tts, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("TTS stop failed while cancelling proactive speech: %s", exc)
+
+    def _is_busy(self) -> bool:
+        with self._busy_lock:
+            return self._busy
+
+    def dispatch_proactive_events(self, *, background: bool = True) -> list[str]:
+        """Speak queued proactive events if the loop is idle (no user turn in progress).
+
+        Returns the texts scheduled/spoken. Runs speech on a daemon thread by default so
+        microphone capture (and therefore a spoken "stop") is never blocked by announcements.
+        """
+        poll = getattr(self.brain, "poll_proactive_events", None)
+        if poll is None or self._is_busy():
+            return []
+        with self._proactive_lock:
+            thread = self._proactive_thread
+            if thread is not None and thread.is_alive():
+                return []
+            try:
+                events = poll()
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("Polling proactive events failed: %s", exc)
+                return []
+            texts = [event.text for event in events if event.text.strip()]
+            if not texts:
+                return []
+            self._proactive_cancel.clear()
+            if not background:
+                self._speak_proactive(texts)
+                return texts
+            thread = threading.Thread(
+                target=self._speak_proactive,
+                args=(texts,),
+                name="pantherx-proactive-speech",
+                daemon=True,
+            )
+            self._proactive_thread = thread
+            thread.start()
+            return texts
+
+    def _speak_proactive(self, texts: list[str]) -> None:
+        queue = getattr(self.brain, "proactive_queue", None)
+        for index, text in enumerate(texts):
+            if self._proactive_cancel.is_set() or self._is_busy():
+                self._requeue_unspoken(texts[index:])
+                return
+            if queue is not None and getattr(queue, "suppressed", False):
+                return
+            try:
+                self.tts.speak(text)
+            except Exception as exc:
+                logger.warning("Proactive TTS failed: %s", exc)
+        if self._proactive_cancel.is_set():
+            return
+
+    def _requeue_unspoken(self, texts: list[str]) -> None:
+        """Put announcements interrupted by a normal user turn back on the queue (not after stop)."""
+        queue = getattr(self.brain, "proactive_queue", None)
+        enqueue = getattr(self.brain, "enqueue_proactive_event", None)
+        if queue is None or enqueue is None or getattr(queue, "suppressed", False):
+            return
+        for text in texts:
+            try:
+                enqueue(kind="deferred", text=text, priority=5, source="voice_loop")
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("Could not requeue proactive event: %s", exc)
+
+    def wait_for_proactive_speech(self, timeout: float | None = None) -> None:
+        thread = self._proactive_thread
+        if thread is not None:
+            thread.join(timeout)
+
     def run(
         self,
         *,
@@ -127,11 +226,15 @@ class VoiceLoop:
     ) -> int:
         turns = 0
         while max_turns is None or turns < max_turns:
+            self.dispatch_proactive_events()
             try:
                 result = self.run_once()
             except (KeyboardInterrupt, EOFError, StopIteration):
                 break
             turns += 1
+            if result.ignored:
+                # Idle tick (silence or not addressed): safe moment for due timers/greetings.
+                self.dispatch_proactive_events()
             if on_turn is not None:
                 on_turn(result)
         return 0
