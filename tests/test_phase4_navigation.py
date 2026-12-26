@@ -476,3 +476,147 @@ def test_snapshot_serialization_and_html_helper() -> None:
     assert data["velocity"] == {"linear_mps": 0.4, "angular_dps": -15.0}
     assert data["active_target"] == "dock"
     assert "<canvas" in render_visualizer_html()
+
+
+def test_patrol_does_not_teleport_pose_when_controller_attached_and_stop_freezes_in_place(
+    tmp_path: Path,
+) -> None:
+    """With SimulatedRobotController attached, patrol starts from current pose and stop freezes in place."""
+    adapter = SimRobotAdapter()
+    safety = SafetyPolicy(SafetyConfig(max_velocity_mps=1.0))
+    ctrl = SimulatedRobotController(adapter=adapter, safety=safety, auto_step=False)
+    scene_store = SceneStateStore()
+    nav = LocalNavigator(controller=ctrl, perception=scene_store, safety=safety)
+    memory = MemoryStore(tmp_path / "memory.db")
+    brain = BrainService(
+        config=BrainConfig(cloud_available=True),
+        adapter=adapter,
+        memory=memory,
+        safety=safety,
+        scene_store=scene_store,
+        controller=ctrl,
+        navigator=nav,
+    )
+
+    stand_resp = brain.handle_utterance("Panther, stand up.")
+    assert stand_resp.ok
+    assert stand_resp.state.pose == RobotPose(0.0, 0.0, 0.0)
+
+    patrol_resp = brain.handle_utterance("Panther Patrol")
+    assert patrol_resp.ok
+    # Must NOT teleport to legacy SimRobotAdapter (1.0, 1.0)
+    assert patrol_resp.state.pose == RobotPose(0.0, 0.0, 0.0)
+    assert adapter.get_state().pose == RobotPose(0.0, 0.0, 0.0)
+
+    # Advance continuous patrol motion via navigator ticks
+    for _ in range(10):
+        nav.step(dt=0.1)
+    moved_pose = ctrl.get_pose()
+    assert moved_pose.x > 0.2
+    assert adapter.get_state().pose.x == pytest.approx(moved_pose.x, abs=1e-6)
+
+    # Emergency stop must freeze in place rather than resetting pose to (0, 0)
+    stop_resp = brain.handle_utterance("Panther stop patrol.")
+    assert stop_resp.ok
+    assert stop_resp.state.pose.x == pytest.approx(moved_pose.x, abs=1e-6)
+    assert stop_resp.state.pose.y == pytest.approx(moved_pose.y, abs=1e-6)
+    assert adapter.get_state().pose.x == pytest.approx(moved_pose.x, abs=1e-6)
+    assert brain.visualizer_snapshot().pose.x == pytest.approx(moved_pose.x, abs=1e-6)
+
+
+def test_navigate_to_and_return_home_preserve_continuous_pose_with_controller(
+    tmp_path: Path,
+) -> None:
+    """navigate_to and return_home must not teleport SimRobotAdapter when a controller owns pose."""
+    adapter = SimRobotAdapter()
+    safety = SafetyPolicy(SafetyConfig(max_velocity_mps=1.0))
+    ctrl = SimulatedRobotController(
+        adapter=adapter,
+        safety=safety,
+        auto_step=False,
+        initial_pose=RobotPose(0.75, 0.25, 0.0),
+    )
+    scene_store = SceneStateStore()
+    nav = LocalNavigator(controller=ctrl, perception=scene_store, safety=safety)
+    memory = MemoryStore(tmp_path / "memory.db")
+    brain = BrainService(
+        config=BrainConfig(cloud_available=True),
+        adapter=adapter,
+        memory=memory,
+        safety=safety,
+        scene_store=scene_store,
+        controller=ctrl,
+        navigator=nav,
+    )
+
+    go_resp = brain.handle_utterance("Panther, go to kitchen")
+    assert go_resp.ok
+    assert go_resp.state.pose.x == pytest.approx(0.75, abs=1e-6)
+    assert go_resp.state.pose.y == pytest.approx(0.25, abs=1e-6)
+
+    home_resp = brain.handle_utterance("Panther, return home")
+    assert home_resp.ok
+    assert home_resp.state.pose.x == pytest.approx(0.75, abs=1e-6)
+    assert home_resp.state.pose.y == pytest.approx(0.25, abs=1e-6)
+
+
+def test_bare_sim_adapter_keeps_legacy_discrete_pose_without_controller() -> None:
+    """Without an attached RobotController, SimRobotAdapter keeps its legacy discrete pose jumps."""
+    from pantherx_brain.models import CommandName, RobotCommand
+
+    adapter = SimRobotAdapter()
+    res = adapter.execute(RobotCommand(CommandName.PATROL))
+    assert res.state.pose == RobotPose(1.0, 1.0, 180.0)
+    res_home = adapter.execute(RobotCommand(CommandName.RETURN_HOME))
+    assert res_home.state.pose == RobotPose(0.0, 0.0, 0.0)
+
+
+def test_visualizer_projects_live_detections_and_preserves_patrol_target_when_blocked() -> None:
+    """When patrol is blocked by a live camera detection, /visualizer still shows target, path, and red obstacles."""
+    adapter = SimRobotAdapter()
+    safety = SafetyPolicy(SafetyConfig(max_velocity_mps=1.0))
+    ctrl = SimulatedRobotController(adapter=adapter, safety=safety, auto_step=False)
+    scene_store = SceneStateStore()
+    scene_store.update(
+        SceneState(
+            detections=(
+                Detection(
+                    label="person",
+                    confidence=0.93,
+                    bbox=BoundingBox(0.25, 0.1, 0.75, 0.9),
+                    bearing=Bearing.CENTER,
+                    proximity=Proximity.NEAR,
+                ),
+                Detection(
+                    label="book",
+                    confidence=0.50,
+                    bbox=BoundingBox(0.75, 0.5, 0.85, 0.65),
+                    bearing=Bearing.RIGHT,
+                    proximity=Proximity.FAR,
+                ),
+            )
+        )
+    )
+    nav = LocalNavigator(controller=ctrl, perception=scene_store, safety=safety)
+
+    nav.start_patrol()
+    assert nav.status == NavigationStatus.BLOCKED
+
+    snap = nav.snapshot()
+    assert snap.status == "blocked"
+    assert snap.active_target == "patrol"
+    assert len(snap.planned_path) == 4
+    obstacle_labels = {obs.label for obs in snap.obstacles}
+    assert obstacle_labels == {"person", "book"}
+    person_obs = next(obs for obs in snap.obstacles if obs.label == "person")
+    assert person_obs.x == pytest.approx(0.5, abs=1e-3)
+    assert person_obs.y == pytest.approx(0.0, abs=1e-3)
+
+    # When targeting a detected object, it projects as a Target (green) while blockers stay Obstacles (red).
+    nav.navigate_to("book")
+    nav_snap = nav.snapshot()
+    assert nav_snap.status == "blocked"
+    assert nav_snap.active_target == "book"
+    assert len(nav_snap.planned_path) == 1
+    assert [t.name for t in nav_snap.targets] == ["book"]
+    assert [o.label for o in nav_snap.obstacles] == ["person"]

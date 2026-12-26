@@ -288,14 +288,15 @@ class BrainService:
             )
 
         self._sync_navigation_for_command(planned.command)
+        state = self.get_state()
         self.memory.log_event("command", planned.command.name.value)
         self.memory.set_task(planned.rationale)
         if planned.command.name == CommandName.SPEAK and planned.command.value:
             self.memory.remember("last_spoken_text", planned.command.value)
         self.memory.log_event("response", result.message)
         self.memory.record_turn(transcript, result.message, tool_name=planned.command.name.value)
-        self._log_state_snapshot(result.state)
-        return BrainResponse(result.accepted, transcript, result.message, result.state)
+        self._log_state_snapshot(state)
+        return BrainResponse(result.accepted, transcript, result.message, state)
 
     def _execute_tool_call(
         self,
@@ -309,13 +310,14 @@ class BrainService:
             self._bump_stop_epoch()
             result = self.adapter.emergency_stop()
             self._stop_navigator()
+            state = self.get_state()
             self.memory.log_event("tool", ToolName.STOP.value)
             self.memory.log_event("command", CommandName.STOP.value)
             self.memory.set_task("stopping")
             self.memory.log_event("response", result.message)
             self.memory.record_turn(transcript, result.message, tool_name=ToolName.STOP.value)
-            self._log_state_snapshot(result.state)
-            return BrainResponse(result.accepted, transcript, result.message, result.state)
+            self._log_state_snapshot(state)
+            return BrainResponse(result.accepted, transcript, result.message, state)
 
         if tool_call.name == ToolName.SPEAK:
             text = str(tool_call.arguments["text"]).strip()
@@ -409,13 +411,14 @@ class BrainService:
             )
 
         self._sync_navigation_for_command(command)
+        state = self.get_state()
         self.memory.log_event("tool", tool_name.value)
         self.memory.log_event("command", command.name.value)
         self.memory.set_task(rationale)
         self.memory.log_event("response", result.message)
         self.memory.record_turn(transcript, result.message, tool_name=tool_name.value)
-        self._log_state_snapshot(result.state)
-        return BrainResponse(result.accepted, transcript, result.message, result.state)
+        self._log_state_snapshot(state)
+        return BrainResponse(result.accepted, transcript, result.message, state)
 
     def _handle_look_for(self, query: str) -> str:
         scene = self.scene_store.latest_scene()
