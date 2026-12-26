@@ -83,6 +83,7 @@ class VoiceLoop:
         debug_audio: bool = False,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.brain = brain
         self.capture = capture
@@ -95,6 +96,7 @@ class VoiceLoop:
         self.debug_audio = debug_audio
         self._clock: Callable[[], float] = clock or time.monotonic
         self._sleep: Callable[[float], None] = sleep or time.sleep
+        self._stop_event = stop_event
         self._busy_lock = threading.Lock()
         self._busy = False
         self._tts_lock = threading.Lock()
@@ -157,7 +159,10 @@ class VoiceLoop:
             return
         remaining = cooldown - (self._clock() - last_finished)
         if remaining > 0.0:
-            self._sleep(remaining)
+            if self._stop_event is not None:
+                self._stop_event.wait(remaining)
+            else:
+                self._sleep(remaining)
 
     def process_transcript(self, transcript: str, requested_by: str = "voice") -> VoiceTurnResult:
         cleaned = transcript.strip()
@@ -219,7 +224,11 @@ class VoiceLoop:
         print(" ".join(parts), flush=True)
 
     def run_once(self, requested_by: str = "voice") -> VoiceTurnResult:
+        if self._stop_event is not None and self._stop_event.is_set():
+            return VoiceTurnResult(transcript="", ignored=True)
         self._wait_post_tts_cooldown()
+        if self._stop_event is not None and self._stop_event.is_set():
+            return VoiceTurnResult(transcript="", ignored=True)
         voice_config = self.brain.config.voice
         echo_guard_s = voice_config.echo_guard_seconds
         tts_before = self._is_tts_active_or_recent(echo_guard_s)
