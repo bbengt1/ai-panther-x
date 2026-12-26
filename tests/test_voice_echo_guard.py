@@ -211,3 +211,40 @@ def test_post_tts_cooldown_only_applies_to_live_microphones(tmp_path: Path) -> N
     loop_mock.dispatch_proactive_events(background=False)
     loop_mock.run_once()
     assert sleeps == []
+
+
+def test_vad_ignores_single_transient_desk_click() -> None:
+    from pantherx_brain.voice.capture import collect_vad_utterance
+
+    quiet = struct.pack("<1600h", *([0] * 1600))
+    click = struct.pack("<1600h", *([3000] * 1600))
+    # Single 100ms bump surrounded by quiet chunks must not trigger an utterance.
+    stream = [quiet, quiet, click, quiet, quiet, quiet, quiet, quiet, quiet, quiet]
+    result = collect_vad_utterance(
+        stream,
+        threshold=0.005,
+        chunk_ms=100,
+        pre_roll_seconds=0.5,
+        silence_seconds=0.8,
+        idle_timeout_seconds=1.0,
+    )
+    assert result == b""
+
+
+def test_vad_triggers_on_two_consecutive_loud_chunks_preserving_pre_roll() -> None:
+    from pantherx_brain.voice.capture import collect_vad_utterance
+
+    quiet = struct.pack("<1600h", *([0] * 1600))
+    loud = struct.pack("<1600h", *([3000] * 1600))
+    # 2 quiet pre-roll + 2 consecutive loud chunks + 8 trailing quiet chunks (0.8s endpoint).
+    stream = [quiet, quiet, loud, loud] + [quiet] * 8
+    result = collect_vad_utterance(
+        stream,
+        threshold=0.005,
+        chunk_ms=100,
+        pre_roll_seconds=0.5,
+        silence_seconds=0.8,
+        idle_timeout_seconds=1.0,
+    )
+    # All 12 chunks preserved (2 pre-roll + 2 loud + 8 trailing silence).
+    assert len(result) == 12 * len(quiet)

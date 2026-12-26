@@ -34,6 +34,9 @@ class VoiceConfig:
     # Returns an empty frame when no speech starts within this window so VoiceLoop can
     # poll the proactive event queue (due timers/greetings) about once per second.
     vad_idle_timeout_seconds: float = 1.0
+    # Require consecutive loud chunks (default 2 x 100ms = 200ms) so single transient
+    # desk clicks or room bumps never trigger Whisper.
+    vad_min_speech_chunks: int = 2
     # Self-echo guard: drops STT transcripts that overlap Panther's own active or recent
     # TTS output (never blocks emergency stop/freeze/halt). 0.0 disables echo filtering.
     echo_guard_seconds: float = 1.5
