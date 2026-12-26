@@ -24,6 +24,9 @@ class VisualizerSnapshot:
     last_spoken: str | None = None
     gait_state: str = "sitting"
     collision_detected: bool = False
+    active_emote: str | None = None
+    companion_mode: str = "off"
+    companion_mood: str = "calm"
 
 
 def snapshot_to_dict(snapshot: VisualizerSnapshot) -> dict[str, Any]:
@@ -78,6 +81,9 @@ def snapshot_to_dict(snapshot: VisualizerSnapshot) -> dict[str, Any]:
         "last_spoken": snapshot.last_spoken,
         "gait_state": snapshot.gait_state,
         "collision_detected": snapshot.collision_detected,
+        "active_emote": snapshot.active_emote,
+        "companion_mode": snapshot.companion_mode,
+        "companion_mood": snapshot.companion_mood,
     }
 
 
@@ -209,6 +215,11 @@ def render_visualizer_html() -> str:
     .badge.navigating, .badge.patrolling { background: #ccfbf1; color: #0f766e; }
     .badge.arrived { background: #dcfce7; color: #166534; }
     .badge.blocked, .badge.stopped { background: #fee2e2; color: #991b1b; }
+    .badge.happy { background: #dcfce7; color: #166534; }
+    .badge.curious { background: #e0f2fe; color: #0369a1; }
+    .badge.resting { background: #f1f5f9; color: #475569; }
+    .badge.calm { background: #ccfbf1; color: #0f766e; }
+    .badge.alert { background: #fef3c7; color: #92400e; }
     ul.det-list {
       margin: 6px 0 0 0;
       padding-left: 18px;
@@ -252,6 +263,11 @@ def render_visualizer_html() -> str:
         <div class="card">
           <div class="label">Active Target</div>
           <div id="target-val" class="value">none</div>
+        </div>
+        <div class="card">
+          <div class="label">Companion &amp; Emote</div>
+          <div><span id="mood-badge" class="badge calm">calm</span> <span id="companion-mode-text" style="margin-left:8px;color:var(--muted)">mode: off</span></div>
+          <div id="emote-val" style="margin-top:6px;font-size:0.92rem;color:var(--muted)">emote: none</div>
         </div>
         <div class="card">
           <div class="label">Last Command / Spoken</div>
@@ -372,6 +388,20 @@ def render_visualizer_html() -> str:
       document.getElementById("vel-val").textContent =
         snap.velocity.linear_mps.toFixed(2) + " m/s, " + snap.velocity.angular_dps.toFixed(1) + " deg/s";
       document.getElementById("target-val").textContent = snap.active_target || "none";
+      const moodBadge = document.getElementById("mood-badge");
+      if (moodBadge) {
+        const mood = snap.companion_mood || "calm";
+        moodBadge.textContent = mood;
+        moodBadge.className = "badge " + mood;
+      }
+      const compMode = document.getElementById("companion-mode-text");
+      if (compMode) {
+        compMode.textContent = "mode: " + (snap.companion_mode || "off");
+      }
+      const emoteVal = document.getElementById("emote-val");
+      if (emoteVal) {
+        emoteVal.textContent = "emote: " + (snap.active_emote || "none");
+      }
       document.getElementById("cmd-val").textContent = snap.last_command || "none";
       document.getElementById("spoken-val").textContent = snap.last_spoken || "—";
 

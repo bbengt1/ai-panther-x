@@ -373,6 +373,8 @@ class PoCRuntime:
                 ):
                     self.navigator.step(dt=interval)
                     self._nav_ticks += 1
+                elif self.brain.companion is not None:
+                    self.brain.companion.step(dt=interval)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning("Navigation tick error: %s", exc)
             self._stop_event.wait(interval)

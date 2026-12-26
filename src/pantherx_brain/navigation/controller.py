@@ -6,8 +6,17 @@ from enum import StrEnum
 from typing import Protocol
 
 from ..adapters.sim_adapter import SimRobotAdapter
+from ..companion.emotes import (
+    EMOTE_DURATION_SECONDS,
+    EMOTE_MOOD_MAP,
+    EMOTE_POSTURE_MAP,
+    EMOTE_SPEECH_MAP,
+    CompanionMood,
+    DogEmote,
+    EmoteState,
+)
 from ..config import SafetyConfig
-from ..models import CommandResult, RobotPose
+from ..models import CommandName, CommandResult, RobotCommand, RobotMode, RobotPose, RobotState
 from ..perception import Obstacle
 from ..safety import SafetyPolicy
 
@@ -104,6 +113,11 @@ class SimulatedRobotController:
         self._last_collision_label: str | None = None
         self._collision_count: int = 0
         self._emergency_stopped: bool = False
+        self._active_emote: DogEmote | None = None
+        self._emote_elapsed_s: float = 0.0
+        self._emote_duration_s: float = 0.0
+        self._emote_base_heading_deg: float = self._pose.heading_deg
+        self._mood: CompanionMood = CompanionMood.CALM
         if self._adapter is not None:
             self._adapter.set_external_pose_control(True)
             self._adapter.sync_pose(self._pose)
@@ -151,6 +165,36 @@ class SimulatedRobotController:
     @property
     def emergency_stopped(self) -> bool:
         return self._emergency_stopped
+
+    @property
+    def adapter(self) -> SimRobotAdapter | None:
+        return self._adapter
+
+    @property
+    def active_emote(self) -> DogEmote | None:
+        return self._active_emote
+
+    @property
+    def mood(self) -> CompanionMood:
+        return self._mood
+
+    @property
+    def emote_state(self) -> EmoteState:
+        emote = self._active_emote
+        if emote is None:
+            return EmoteState(
+                emote=None,
+                mood=self._mood,
+                progress=0.0,
+                posture=self._gait_state.value,
+            )
+        dur = max(self._emote_duration_s, 1e-6)
+        return EmoteState(
+            emote=emote,
+            mood=self._mood,
+            progress=min(1.0, self._emote_elapsed_s / dur),
+            posture=EMOTE_POSTURE_MAP[emote],
+        )
 
     @property
     def obstacles(self) -> tuple[Obstacle, ...]:
@@ -306,6 +350,7 @@ class SimulatedRobotController:
         self._linear_mps = 0.0
         self._angular_dps = 0.0
         self._gait_state = GaitState.STOPPED
+        self.cancel_emote()
         self._sync_adapter_pose()
 
     def emergency_stop(self, *, notify_adapter: bool = True) -> CommandResult | None:
@@ -314,10 +359,105 @@ class SimulatedRobotController:
         self._angular_dps = 0.0
         self._gait_state = GaitState.STOPPED
         self._emergency_stopped = True
+        self.cancel_emote()
+        self._mood = CompanionMood.ALERT
         self._sync_adapter_pose()
         if notify_adapter and self._adapter is not None:
             return self._adapter.emergency_stop()
         return None
+
+    def perform_emote(self, emote: DogEmote) -> CommandResult:
+        """Execute a simulated dog emote after validating safety policy."""
+        if self._adapter is not None:
+            state = self._adapter.get_state()
+            cmd_name = CommandName.SIT if emote == DogEmote.SIT else CommandName.STAND
+            self._safety.validate(state, RobotCommand(cmd_name))
+        if self._motion_blocked_by_safety():
+            self.stop()
+            state = (
+                self._adapter.get_state()
+                if self._adapter is not None
+                else RobotState(mode=RobotMode.STOPPED, pose=self.get_pose())
+            )
+            return CommandResult(False, "Emote blocked by safety policy.", state)
+
+        self._linear_mps = 0.0
+        self._angular_dps = 0.0
+        self._emergency_stopped = False
+        self._active_emote = emote
+        self._emote_elapsed_s = 0.0
+        self._emote_duration_s = EMOTE_DURATION_SECONDS[emote]
+        self._emote_base_heading_deg = self._pose.heading_deg
+        self._mood = EMOTE_MOOD_MAP[emote]
+
+        if emote in {DogEmote.SIT, DogEmote.LIE_DOWN, DogEmote.IDLE_REST}:
+            self._gait_state = GaitState.SITTING
+        else:
+            self._gait_state = GaitState.STANDING
+
+        self._sync_adapter_pose()
+        if self._adapter is not None:
+            self._adapter.set_emote(emote.value)
+            result_state = self._adapter.get_state()
+        else:
+            mode = (
+                RobotMode.SITTING
+                if self._gait_state == GaitState.SITTING
+                else RobotMode.STANDING
+            )
+            result_state = RobotState(
+                mode=mode,
+                pose=self.get_pose(),
+                active_behavior=f"emote:{emote.value}",
+            )
+        return CommandResult(True, EMOTE_SPEECH_MAP[emote], result_state)
+
+    def cancel_emote(self) -> None:
+        """Cancel any active emote and restore base heading if mid-wiggle."""
+        if self._active_emote in {DogEmote.HAPPY_WIGGLE, DogEmote.GREET}:
+            self._pose = RobotPose(
+                x=self._pose.x,
+                y=self._pose.y,
+                heading_deg=_normalize_heading(self._emote_base_heading_deg),
+            )
+            self._sync_adapter_pose()
+        self._active_emote = None
+        self._emote_elapsed_s = 0.0
+        self._emote_duration_s = 0.0
+        if self._adapter is not None:
+            cur_behavior = self._adapter.get_state().active_behavior
+            if cur_behavior and cur_behavior.startswith("emote:"):
+                self._adapter.set_emote(None)
+
+    def step_emote(self, dt: float) -> EmoteState:
+        """Advance simulated emote animation (e.g., happy wiggle heading oscillation)."""
+        if self._active_emote is None or dt <= 0.0:
+            return self.emote_state
+        if self._motion_blocked_by_safety():
+            self.stop()
+            return self.emote_state
+
+        self._emote_elapsed_s += float(dt)
+        emote = self._active_emote
+
+        if emote in {DogEmote.HAPPY_WIGGLE, DogEmote.GREET}:
+            amplitude_deg = 8.0 if emote == DogEmote.HAPPY_WIGGLE else 5.0
+            offset = amplitude_deg * math.sin(self._emote_elapsed_s * 2.0 * math.pi * 2.0)
+            self._pose = RobotPose(
+                x=self._pose.x,
+                y=self._pose.y,
+                heading_deg=_normalize_heading(self._emote_base_heading_deg + offset),
+            )
+            self._sync_adapter_pose()
+
+        # Finite-duration expressive tricks settle cleanly once finished; sustained postures stay active.
+        if (
+            emote in {DogEmote.SHAKE_PAW, DogEmote.PLAY_BOW, DogEmote.HAPPY_WIGGLE, DogEmote.GREET}
+            and self._emote_elapsed_s >= self._emote_duration_s
+        ):
+            self.cancel_emote()
+
+        return self.emote_state
 
     def stand(self) -> None:
         self._linear_mps = 0.0

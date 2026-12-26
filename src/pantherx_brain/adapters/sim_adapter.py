@@ -36,6 +36,11 @@ class SimRobotAdapter(RobotAdapter):
         self._state.pose = RobotPose(x=pose.x, y=pose.y, heading_deg=pose.heading_deg)
         self._state.updated_at = utc_now()
 
+    def set_emote(self, emote_name: str | None) -> None:
+        """Record an active emote in ``active_behavior`` without moving the robot pose."""
+        self._state.active_behavior = f"emote:{emote_name}" if emote_name else None
+        self._state.updated_at = utc_now()
+
     def emergency_stop(self) -> CommandResult:
         self._state.mode = RobotMode.STOPPED
         self._state.active_behavior = None
