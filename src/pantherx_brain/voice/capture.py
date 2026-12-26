@@ -299,6 +299,8 @@ class SoundDeviceAudioCapture:
         self._input_fn = input_fn
         self._importer = importer
         self._stop_event = stop_event
+        self._stream_lock = threading.Lock()
+        self._active_stream: Any = None
 
     def _load_backends(self) -> tuple[Any, Any]:
         try:
@@ -324,6 +326,19 @@ class SoundDeviceAudioCapture:
             device_list = devices
         return resolve_input_device(query, device_list)
 
+    def abort(self) -> None:
+        """Abort any active PortAudio input stream immediately during shutdown."""
+        with self._stream_lock:
+            stream = self._active_stream
+        if stream is None:
+            return
+        abort_fn = getattr(stream, "abort", None)
+        if callable(abort_fn):
+            try:
+                abort_fn()
+            except Exception:  # pragma: no cover - defensive during shutdown
+                pass
+
     def uses_vad(self) -> bool:
         """Energy-VAD utterance capture applies in wake-word mode when enabled and gated."""
         mode = self.config.wake_mode.strip().lower()
@@ -343,6 +358,7 @@ class SoundDeviceAudioCapture:
                 tobytes = getattr(data, "tobytes", None)
                 yield tobytes() if callable(tobytes) else bytes(data)
 
+        stream: Any = None
         try:
             stream = sd.RawInputStream(
                 samplerate=sample_rate,
@@ -351,6 +367,8 @@ class SoundDeviceAudioCapture:
                 blocksize=chunk_samples,
                 device=device,
             )
+            with self._stream_lock:
+                self._active_stream = stream
             with stream:
                 return collect_vad_utterance(
                     _read_chunks(stream),
@@ -364,7 +382,13 @@ class SoundDeviceAudioCapture:
                     stop_event=self._stop_event,
                 )
         except Exception as exc:
+            if self._stop_event is not None and self._stop_event.is_set():
+                return b""
             raise AudioCaptureError(f"Failed to capture audio from microphone: {exc}") from exc
+        finally:
+            with self._stream_lock:
+                if self._active_stream is stream:
+                    self._active_stream = None
 
     def capture_utterance(self) -> AudioFrame:
         if self._stop_event is not None and self._stop_event.is_set():

@@ -336,6 +336,9 @@ class PoCRuntime:
     def request_stop(self) -> None:
         """Signal all loops (voice, nav, vision, proactive TTS) to stop immediately."""
         self._stop_event.set()
+        abort_capture = getattr(self.audio_capture, "abort", None)
+        if callable(abort_capture):
+            abort_capture()
         self.voice_loop.cancel_proactive_speech()
         publisher_stop_event = getattr(self.scene_publisher, "_stop_event", None)
         if isinstance(publisher_stop_event, Event):

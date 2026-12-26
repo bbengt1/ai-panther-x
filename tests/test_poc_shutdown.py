@@ -133,3 +133,53 @@ def test_run_poc_restores_signal_handlers(tmp_path: Path) -> None:
     assert code == 0
     assert signal.getsignal(signal.SIGINT) == prev_sigint
     assert signal.getsignal(signal.SIGTERM) == prev_sigterm
+
+
+def test_sounddevice_capture_abort_calls_active_stream_abort() -> None:
+    aborted = threading.Event()
+    started = threading.Event()
+    stop_event = threading.Event()
+
+    class _FakeStream:
+        def __enter__(self) -> _FakeStream:
+            started.set()
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, _frames: int) -> tuple[bytes, bool]:
+            aborted.wait(timeout=2.0)
+            raise RuntimeError("stream aborted")
+
+        def abort(self) -> None:
+            aborted.set()
+
+    class _FakeSD:
+        def query_devices(self) -> list[dict[str, object]]:
+            return []
+
+        def RawInputStream(self, **_kwargs: object) -> _FakeStream:  # noqa: N802
+            return _FakeStream()
+
+    def _fake_import(name: str) -> object:
+        if name == "sounddevice":
+            return _FakeSD()
+        return object()
+
+    capture = SoundDeviceAudioCapture(
+        VoiceConfig(wake_mode="wake_word", silence_rms_threshold=0.005),
+        importer=_fake_import,
+        stop_event=stop_event,
+    )
+    results: list[AudioFrame] = []
+    t = threading.Thread(target=lambda: results.append(capture.capture_utterance()), daemon=True)
+    t.start()
+    assert started.wait(timeout=1.0)
+    stop_event.set()
+    capture.abort()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert aborted.is_set()
+    assert len(results) == 1
+    assert results[0].pcm_bytes == b""
