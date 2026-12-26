@@ -259,6 +259,8 @@ def collect_vad_utterance(
 class SoundDeviceAudioCapture:
     """Microphone capture via sounddevice + numpy (lazy-imported for headless Linux CI)."""
 
+    is_live_microphone: bool = True
+
     def __init__(
         self,
         config: VoiceConfig | None = None,

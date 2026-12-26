@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
-from collections.abc import Callable
+import time
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .capture import AudioCapture, WakeWordGate, compute_pcm16_peak_rms, is_silent_audio
+from .fast_path import is_safety_stop
 from .stt import SpeechToText
 from .tts import TextToSpeech
 
@@ -14,6 +18,46 @@ if TYPE_CHECKING:
     from ..brain import BrainResponse, BrainService
 
 logger = logging.getLogger(__name__)
+
+_ECHO_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def is_likely_self_echo(
+    transcript: str,
+    recent_spoken_texts: Sequence[str],
+    *,
+    min_overlap: float = 0.45,
+) -> bool:
+    """Return True if *transcript* looks like Panther's own recent TTS output.
+
+    Emergency safety stop phrases (``stop``, ``freeze``, ``halt``) are NEVER treated
+    as self-echo so spoken barge-in always halts the robot immediately.
+    """
+    cleaned = transcript.strip()
+    if not cleaned or not recent_spoken_texts:
+        return False
+    if is_safety_stop(cleaned):
+        return False
+
+    transcript_tokens = _ECHO_TOKEN_RE.findall(cleaned.lower())
+    if not transcript_tokens:
+        return False
+    transcript_norm = " ".join(transcript_tokens)
+    transcript_set = set(transcript_tokens)
+
+    for spoken in recent_spoken_texts:
+        spoken_tokens = _ECHO_TOKEN_RE.findall(spoken.lower())
+        if not spoken_tokens:
+            continue
+        spoken_norm = " ".join(spoken_tokens)
+        if (len(transcript_tokens) >= 2 or len(transcript_norm) >= 6) and (
+            transcript_norm in spoken_norm
+        ):
+            return True
+        overlap = len(transcript_set & set(spoken_tokens)) / len(transcript_set)
+        if overlap >= min_overlap:
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -37,6 +81,8 @@ class VoiceLoop:
         wake_mode: str | None = None,
         wake_word: str | None = None,
         debug_audio: bool = False,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.brain = brain
         self.capture = capture
@@ -47,14 +93,71 @@ class VoiceLoop:
             wake_word=wake_word or brain.config.robot_name,
         )
         self.debug_audio = debug_audio
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._sleep: Callable[[float], None] = sleep or time.sleep
         self._busy_lock = threading.Lock()
         self._busy = False
+        self._tts_lock = threading.Lock()
+        self._tts_active = 0
+        self._tts_last_finished_at: float | None = None
+        self._recent_spoken: deque[tuple[float, str]] = deque(maxlen=8)
         self._proactive_thread: threading.Thread | None = None
         self._proactive_cancel = threading.Event()
         self._proactive_lock = threading.Lock()
         register = getattr(brain, "set_proactive_preempt_callback", None)
         if callable(register):
             register(self.cancel_proactive_speech)
+
+    def _speak_with_echo_tracking(self, text: str) -> None:
+        now = self._clock()
+        with self._tts_lock:
+            self._tts_active += 1
+            self._recent_spoken.append((now, text))
+        try:
+            self.tts.speak(text)
+        finally:
+            finished = self._clock()
+            with self._tts_lock:
+                self._tts_active = max(0, self._tts_active - 1)
+                self._tts_last_finished_at = finished
+                self._recent_spoken.append((finished, text))
+
+    def _is_tts_active_or_recent(self, guard_seconds: float) -> bool:
+        if guard_seconds <= 0.0:
+            return False
+        now = self._clock()
+        with self._tts_lock:
+            if self._tts_active > 0:
+                return True
+            if self._tts_last_finished_at is None:
+                return False
+            return (now - self._tts_last_finished_at) <= guard_seconds
+
+    def _recent_spoken_texts(self, guard_seconds: float) -> list[str]:
+        if guard_seconds <= 0.0:
+            return []
+        now = self._clock()
+        with self._tts_lock:
+            active = self._tts_active > 0
+            # Keep every active utterance plus anything spoken within the guard window
+            # (with a small margin for long proactive announcements).
+            max_age = guard_seconds + (15.0 if active else 0.0)
+            return [text for ts, text in self._recent_spoken if (now - ts) <= max_age]
+
+    def _wait_post_tts_cooldown(self) -> None:
+        if not getattr(self.capture, "is_live_microphone", False):
+            return
+        cooldown = self.brain.config.voice.post_tts_cooldown_seconds
+        if cooldown <= 0.0:
+            return
+        with self._tts_lock:
+            last_finished = self._tts_last_finished_at
+            active = self._tts_active > 0
+        if active or last_finished is None:
+            return
+        remaining = cooldown - (self._clock() - last_finished)
+        if remaining > 0.0:
+            self._sleep(remaining)
 
     def process_transcript(self, transcript: str, requested_by: str = "voice") -> VoiceTurnResult:
         cleaned = transcript.strip()
@@ -77,7 +180,7 @@ class VoiceLoop:
         spoken: str | None = None
         if response.spoken_response.strip():
             try:
-                self.tts.speak(response.spoken_response)
+                self._speak_with_echo_tracking(response.spoken_response)
                 spoken = response.spoken_response
             except Exception as exc:
                 logger.warning("VoiceLoop TTS failed after handling utterance: %s", exc)
@@ -97,6 +200,7 @@ class VoiceLoop:
         gated: bool,
         transcript: str | None,
         duration_s: float | None = None,
+        echo: bool = False,
     ) -> None:
         if not self.debug_audio:
             return
@@ -108,12 +212,19 @@ class VoiceLoop:
         ]
         if duration_s is not None:
             parts.append(f"duration_s={duration_s:.2f}")
+        if echo:
+            parts.append("echo=yes")
         if transcript is not None:
             parts.append(f"transcript={transcript!r}")
         print(" ".join(parts), flush=True)
 
     def run_once(self, requested_by: str = "voice") -> VoiceTurnResult:
+        self._wait_post_tts_cooldown()
+        voice_config = self.brain.config.voice
+        echo_guard_s = voice_config.echo_guard_seconds
+        tts_before = self._is_tts_active_or_recent(echo_guard_s)
         frame = self.capture.capture_utterance()
+        tts_during_or_recent = tts_before or self._is_tts_active_or_recent(echo_guard_s)
         if not frame.pcm_bytes:
             # Silent idle tick from energy-VAD capture (no speech within the idle timeout).
             # Skip STT entirely; the caller polls the proactive queue right after this turn.
@@ -121,7 +232,6 @@ class VoiceLoop:
         # Silence/energy gate: never hand silent or near-silent windows to Whisper,
         # which otherwise hallucinates repetition loops on room noise. Peak-chunk RMS
         # keeps brief utterances inside a multi-second window from being diluted.
-        voice_config = self.brain.config.voice
         threshold = voice_config.silence_rms_threshold
         sample_rate = frame.sample_rate_hz or voice_config.sample_rate_hz
         peak_rms = compute_pcm16_peak_rms(frame.pcm_bytes, sample_rate=sample_rate)
@@ -140,6 +250,21 @@ class VoiceLoop:
             )
             return VoiceTurnResult(transcript="", ignored=True)
         transcript = self.stt.transcribe(frame)
+        if (
+            echo_guard_s > 0.0
+            and tts_during_or_recent
+            and is_likely_self_echo(transcript, self._recent_spoken_texts(echo_guard_s))
+        ):
+            logger.debug("Ignoring self-echo transcript during/after TTS: %r", transcript)
+            self._debug_audio(
+                peak_rms=peak_rms,
+                threshold=threshold,
+                gated=False,
+                transcript=transcript,
+                duration_s=duration_s,
+                echo=True,
+            )
+            return VoiceTurnResult(transcript=transcript, ignored=True)
         self._debug_audio(
             peak_rms=peak_rms,
             threshold=threshold,
@@ -208,7 +333,7 @@ class VoiceLoop:
             if queue is not None and getattr(queue, "suppressed", False):
                 return
             try:
-                self.tts.speak(text)
+                self._speak_with_echo_tracking(text)
             except Exception as exc:
                 logger.warning("Proactive TTS failed: %s", exc)
         if self._proactive_cancel.is_set():
