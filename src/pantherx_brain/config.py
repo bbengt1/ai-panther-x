@@ -47,6 +47,16 @@ class LLMConfig:
 
 
 @dataclass(slots=True)
+class AssistantConfig:
+    conversation_window: int = 6
+    confirmation_timeout_seconds: float = 15.0
+    persona_style: str = "jarvis"  # "jarvis" | "concise"
+    enable_builtin_tools: bool = True
+    enable_connectors: bool = True
+    expose_tools_to_planner: bool = False
+
+
+@dataclass(slots=True)
 class BrainConfig:
     robot_name: str = "Panther"
     cloud_available: bool = True
@@ -57,3 +67,4 @@ class BrainConfig:
     voice: VoiceConfig = field(default_factory=VoiceConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
+    assistant: AssistantConfig = field(default_factory=AssistantConfig)

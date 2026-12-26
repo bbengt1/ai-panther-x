@@ -5,10 +5,11 @@ import json
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from .assistant.tools import validate_schema_arguments
 from .config import LLMConfig
 from .memory import ConversationTurn
 from .models import RobotState, ToolCall, ToolName
@@ -30,6 +31,14 @@ class InvalidToolCallError(PlannerError):
 
 
 @dataclass(frozen=True, slots=True)
+class AssistantToolCall:
+    """Validated call to an extensible AssistantTool from ToolRegistry."""
+
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class PlannerContext:
     utterance: str
     robot_state: RobotState
@@ -37,13 +46,17 @@ class PlannerContext:
     recent_turns: tuple[ConversationTurn, ...] = ()
     last_task: str | None = None
     robot_name: str = "Panther"
+    extra_tool_schemas: tuple[dict[str, Any], ...] = ()
+    conversation_summary: str | None = None
+    persona_style: str = "jarvis"
 
 
 @dataclass(frozen=True, slots=True)
 class PlannerDecision:
-    tool_call: ToolCall
+    tool_call: ToolCall | None = None
     raw_text: str | None = None
     backend: str = ""
+    assistant_tool_call: AssistantToolCall | None = None
 
 
 class BrainPlanner(Protocol):
@@ -129,7 +142,7 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "type": "function",
         "function": {
             "name": ToolName.STOP.value,
-            "description": "Immediately stop the robot.",
+            "description": "Immediately stop all robot motion.",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -176,10 +189,16 @@ _REQUIRED_ARGS: dict[ToolName, frozenset[str]] = {
     ToolName.DESCRIBE_SCENE: frozenset(),
 }
 
+_CORE_TOOL_VALUES: frozenset[str] = frozenset(item.value for item in ToolName)
 
-def get_tool_schemas() -> list[dict[str, Any]]:
-    """Return a mutable copy of the 6 structured tool schemas for LLM tool calling."""
-    return [dict(schema) for schema in TOOL_SCHEMAS]
+
+def get_tool_schemas(
+    extra_schemas: Sequence[dict[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return a mutable copy of the 6 core tool schemas plus any extra assistant schemas."""
+    schemas = [dict(schema) for schema in TOOL_SCHEMAS]
+    schemas.extend(dict(schema) for schema in extra_schemas)
+    return schemas
 
 
 def summarize_scene(scene: SceneState | None) -> str:
@@ -268,6 +287,43 @@ def validate_tool_call(name: Any, arguments: Any) -> ToolCall:
     return ToolCall(name=tool_name, arguments=clean_args)
 
 
+def _index_extra_schemas(
+    extra_schemas: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    for entry in extra_schemas:
+        fn = entry.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        params = fn.get("parameters")
+        if isinstance(name, str) and name.strip() and isinstance(params, dict):
+            indexed[name.strip()] = params
+    return indexed
+
+
+def validate_any_tool_call(
+    name: Any,
+    arguments: Any,
+    extra_schemas: Sequence[dict[str, Any]] = (),
+) -> tuple[ToolCall | None, AssistantToolCall | None]:
+    """Validate either one of the 6 core ToolName tools or an available AssistantTool."""
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidToolCallError(f"Tool name must be a non-empty string, got {name!r}.")
+    clean_name = name.strip()
+    if clean_name in _CORE_TOOL_VALUES:
+        return validate_tool_call(clean_name, arguments), None
+
+    indexed = _index_extra_schemas(extra_schemas)
+    if clean_name not in indexed:
+        raise InvalidToolCallError(f"Unknown tool name: {name!r}.")
+    try:
+        clean_args = validate_schema_arguments(clean_name, indexed[clean_name], arguments)
+    except ValueError as exc:
+        raise InvalidToolCallError(str(exc)) from exc
+    return None, AssistantToolCall(name=clean_name, arguments=clean_args)
+
+
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```[ \t]*[A-Za-z0-9_-]*[ \t]*\r?\n?(.*?)```", re.DOTALL)
 
@@ -302,11 +358,14 @@ def _iter_json_objects(text: str) -> list[str]:
     return objects
 
 
-def _tool_call_from_json_value(value: Any) -> ToolCall | None:
-    """Convert a decoded JSON value into a strictly validated ToolCall, if it looks like one."""
+def _any_tool_call_from_json_value(
+    value: Any,
+    extra_schemas: Sequence[dict[str, Any]] = (),
+) -> tuple[ToolCall | None, AssistantToolCall | None] | None:
+    """Convert a decoded JSON value into a strictly validated core or assistant tool call."""
     if isinstance(value, list):
         for item in value:
-            found = _tool_call_from_json_value(item)
+            found = _any_tool_call_from_json_value(item, extra_schemas)
             if found is not None:
                 return found
         return None
@@ -315,28 +374,32 @@ def _tool_call_from_json_value(value: Any) -> ToolCall | None:
     if "function" in value:
         fn = value["function"]
         if isinstance(fn, dict):
-            return validate_tool_call(fn.get("name"), fn.get("arguments", fn.get("args")))
+            return validate_any_tool_call(
+                fn.get("name"),
+                fn.get("arguments", fn.get("args")),
+                extra_schemas,
+            )
         if isinstance(fn, str):
-            return validate_tool_call(fn, value.get("arguments", value.get("args", {})))
+            return validate_any_tool_call(
+                fn,
+                value.get("arguments", value.get("args", {})),
+                extra_schemas,
+            )
         return None
     if "name" in value or "tool" in value:
         tool_name = value.get("name", value.get("tool"))
         arguments = value.get("arguments", value.get("args", {}))
-        return validate_tool_call(tool_name, arguments)
+        return validate_any_tool_call(tool_name, arguments, extra_schemas)
     if "tool_calls" in value:
-        return _tool_call_from_json_value(value["tool_calls"])
+        return _any_tool_call_from_json_value(value["tool_calls"], extra_schemas)
     return None
 
 
-def _extract_json_tool_call(text: str) -> ToolCall | None:
-    """Attempt to parse a JSON tool-call object from plain model text.
-
-    Handles Qwen-style `<tool_call>{...}</tool_call>` blocks, fenced
-    ```json ... ``` blocks, raw JSON objects, and JSON embedded in prose.
-    Supported shapes: `{"name"|"tool": ..., "arguments"|"args": ...}` and
-    `{"function": {"name": ..., "arguments": ...}}`. Raises
-    InvalidToolCallError when a tool-call-shaped object fails strict validation.
-    """
+def _extract_json_any_tool_call(
+    text: str,
+    extra_schemas: Sequence[dict[str, Any]] = (),
+) -> tuple[ToolCall | None, AssistantToolCall | None] | None:
+    """Attempt to parse a JSON tool-call object from plain model text."""
     stripped = text.strip()
     if not stripped:
         return None
@@ -354,7 +417,7 @@ def _extract_json_tool_call(text: str) -> ToolCall | None:
         except ValueError:
             whole = None
         if whole is not None:
-            found = _tool_call_from_json_value(whole)
+            found = _any_tool_call_from_json_value(whole, extra_schemas)
             if found is not None:
                 return found
             continue
@@ -363,10 +426,18 @@ def _extract_json_tool_call(text: str) -> ToolCall | None:
                 obj = json.loads(obj_text)
             except ValueError:
                 continue
-            found = _tool_call_from_json_value(obj)
+            found = _any_tool_call_from_json_value(obj, extra_schemas)
             if found is not None:
                 return found
     return None
+
+
+def _extract_json_tool_call(text: str) -> ToolCall | None:
+    """Backward-compatible wrapper returning a validated core ToolCall."""
+    found = _extract_json_any_tool_call(text, ())
+    if found is None:
+        return None
+    return found[0]
 
 
 def build_planner_messages(context: PlannerContext) -> list[dict[str, str]]:
@@ -376,10 +447,40 @@ def build_planner_messages(context: PlannerContext) -> list[dict[str, str]]:
     last_task = context.last_task or "none"
     fault = state.fault_state or "none"
 
+    if context.persona_style == "jarvis":
+        persona = (
+            f"You are {context.robot_name}, a warm, polite, concise, lightly witty, "
+            "loyal home assistant with four legs — Jarvis in a Panther X quadruped robot. "
+            "Keep spoken replies brief (1-2 natural sentences) and helpful."
+        )
+    else:
+        persona = f"You are {context.robot_name}, the local AI brain for a Panther X quadruped robot."
+
+    extra_names: list[str] = []
+    for entry in context.extra_tool_schemas:
+        fn = entry.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            extra_names.append(fn["name"])
+
+    allowed_list = "speak, look_for, navigate_to, patrol, stop, describe_scene"
+    if extra_names:
+        allowed_list = f"{allowed_list}, {', '.join(extra_names)}"
+
+    extra_guide = ""
+    if extra_names:
+        extra_guide = (
+            "- time/date, timers, reminders, notes, or smart-home queries -> "
+            f"use the matching assistant tool ({', '.join(extra_names)})\n"
+        )
+
+    summary_line = ""
+    if context.conversation_summary:
+        summary_line = f"\nEarlier conversation summary: {context.conversation_summary}"
+
     system_prompt = (
-        f"You are {context.robot_name}, the local AI brain for a Panther X quadruped robot. "
+        f"{persona} "
         "You must respond with exactly one tool call chosen from the allowed tools "
-        "(speak, look_for, navigate_to, patrol, stop, describe_scene). "
+        f"({allowed_list}). "
         "Never invent tools or free-form motor commands, and never answer in plain text.\n"
         "Tool selection guide:\n"
         "- 'what do you see', 'what can you see', 'describe the room/scene' -> describe_scene\n"
@@ -387,12 +488,13 @@ def build_planner_messages(context: PlannerContext) -> list[dict[str, str]]:
         "- 'go to X', 'move to X', 'navigate to X' -> navigate_to with target=X\n"
         "- 'patrol', 'patrol the area' -> patrol\n"
         "- 'stop', 'freeze', 'halt' -> stop\n"
+        f"{extra_guide}"
         "- greetings, small talk, and other questions -> speak with a short text reply\n"
         'If you cannot use the tool_calls field, reply with only this JSON: '
         '{"name": "<tool>", "arguments": {...}}\n'
         f"Robot state: mode={state.mode.value}, battery={state.battery_percent:.1f}%, "
         f"fault={fault}, manual_override={state.manual_override}, last_task={last_task}.\n"
-        f"Live scene: {scene_summary}"
+        f"Live scene: {scene_summary}{summary_line}"
     )
 
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
@@ -438,7 +540,7 @@ class OllamaPlanner:
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": build_planner_messages(context),
-            "tools": get_tool_schemas(),
+            "tools": get_tool_schemas(context.extra_tool_schemas),
             "stream": False,
             "options": {"num_predict": self.config.max_tokens},
         }
@@ -473,45 +575,62 @@ class OllamaPlanner:
             fn = first.get("function")
             if not isinstance(fn, dict):
                 raise InvalidToolCallError("Malformed tool_calls.function entry from Ollama.")
-            tool_call = validate_tool_call(fn.get("name"), fn.get("arguments"))
-            return PlannerDecision(tool_call=tool_call, raw_text=raw_text, backend="ollama")
+            core_call, asst_call = validate_any_tool_call(
+                fn.get("name"),
+                fn.get("arguments"),
+                context.extra_tool_schemas,
+            )
+            return PlannerDecision(
+                tool_call=core_call,
+                assistant_tool_call=asst_call,
+                raw_text=raw_text,
+                backend="ollama",
+            )
 
         if raw_text is not None:
-            extracted = _extract_json_tool_call(raw_text)
+            extracted = _extract_json_any_tool_call(raw_text, context.extra_tool_schemas)
             if extracted is not None:
-                return PlannerDecision(tool_call=extracted, raw_text=raw_text, backend="ollama")
+                core_call, asst_call = extracted
+                return PlannerDecision(
+                    tool_call=core_call,
+                    assistant_tool_call=asst_call,
+                    raw_text=raw_text,
+                    backend="ollama",
+                )
 
         raise InvalidToolCallError("Ollama response did not contain a valid tool call.")
 
 
 class MlxPlanner:
-    """Optional local MLX planner (lazy-imports mlx_lm only when plan() runs)."""
+    """Optional Apple Silicon MLX local planner (lazy-imports mlx_lm)."""
 
     def __init__(
         self,
         config: LLMConfig | None = None,
         *,
+        importer: Callable[[str], Any] = importlib.import_module,
         generator: MlxGenerator | None = None,
     ) -> None:
         self.config = config or LLMConfig(enabled=True, backend="mlx")
+        self._importer = importer
         self._generator = generator
-        self._model: Any = None
-        self._tokenizer: Any = None
+        self._loaded: tuple[Any, Any, Any] | None = None
 
     def _ensure_loaded(self) -> tuple[Any, Any, Any]:
-        try:
-            mlx_lm = importlib.import_module("mlx_lm")
-        except ImportError as exc:
-            raise PlannerError(
-                "MLX backend requires optional 'mlx-lm' package on Apple Silicon."
-            ) from exc
-        if self._model is None or self._tokenizer is None:
-            self._model, self._tokenizer = mlx_lm.load(self.config.model)
-        return mlx_lm, self._model, self._tokenizer
+        if self._loaded is None:
+            try:
+                mlx_lm = self._importer("mlx_lm")
+            except ImportError as exc:
+                raise PlannerError(
+                    "MLX planner requires optional 'mlx-lm' package on Apple Silicon."
+                ) from exc
+            model, tokenizer = mlx_lm.load(self.config.model)
+            self._loaded = (mlx_lm, model, tokenizer)
+        return self._loaded
 
     def _format_prompt(self, context: PlannerContext) -> str:
         messages = build_planner_messages(context)
-        schema_json = json.dumps(get_tool_schemas())
+        schema_json = json.dumps(get_tool_schemas(context.extra_tool_schemas))
         lines = [
             f"Allowed tool schemas: {schema_json}",
             'Respond ONLY with a JSON object: {"name": "<tool>", "arguments": {...}}',
@@ -539,10 +658,16 @@ class MlxPlanner:
             except Exception as exc:
                 raise PlannerError(f"MLX generation failed: {exc}") from exc
 
-        tool_call = _extract_json_tool_call(raw_text)
-        if tool_call is None:
+        extracted = _extract_json_any_tool_call(raw_text, context.extra_tool_schemas)
+        if extracted is None:
             raise InvalidToolCallError("MLX response did not contain a valid JSON tool call.")
-        return PlannerDecision(tool_call=tool_call, raw_text=raw_text, backend="mlx")
+        core_call, asst_call = extracted
+        return PlannerDecision(
+            tool_call=core_call,
+            assistant_tool_call=asst_call,
+            raw_text=raw_text,
+            backend="mlx",
+        )
 
 
 def create_planner(

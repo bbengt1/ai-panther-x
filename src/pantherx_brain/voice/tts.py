@@ -1,11 +1,26 @@
 from __future__ import annotations
 
 import importlib
+import logging
+import re
 import subprocess
 from collections.abc import Callable
 from typing import Any, Protocol
 
 from ..config import VoiceConfig
+
+logger = logging.getLogger(__name__)
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split text into concise sentence chunks for lower time-to-first-audio."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    parts = [part.strip() for part in _SENTENCE_SPLIT_RE.split(cleaned) if part.strip()]
+    return parts or [cleaned]
 
 
 class TTSError(RuntimeError):
@@ -64,21 +79,37 @@ class MacOSSayTTS:
 
 
 class KokoroTTS:
-    """Local neural TTS hook backed by Kokoro (lazy-imported)."""
+    """Local neural TTS backed by Kokoro with sentence chunking and optional fallback."""
 
     def __init__(
         self,
         *,
         voice: str = "af_heart",
         lang_code: str = "a",
+        speed: float = 1.0,
         sample_rate_hz: int = 24000,
+        chunk_sentences: bool = True,
         importer: Callable[[str], Any] = importlib.import_module,
+        fallback: TextToSpeech | None = None,
     ) -> None:
         self.voice = voice
         self.lang_code = lang_code
+        self.speed = speed
         self.sample_rate_hz = sample_rate_hz
+        self.chunk_sentences = chunk_sentences
         self._importer = importer
+        self._fallback = fallback
         self._pipeline: Any = None
+
+    def _speak_with_fallback(self, cleaned: str, reason: Exception) -> None:
+        if self._fallback is None:
+            raise TTSError(str(reason)) from reason
+        logger.warning(
+            "Kokoro TTS unavailable (%s); falling back to %s",
+            reason,
+            type(self._fallback).__name__,
+        )
+        self._fallback.speak(cleaned)
 
     def speak(self, text: str) -> None:
         cleaned = text.strip()
@@ -88,18 +119,30 @@ class KokoroTTS:
             kokoro = self._importer("kokoro")
             sd = self._importer("sounddevice")
         except ImportError as exc:
+            if self._fallback is not None:
+                self._speak_with_fallback(cleaned, exc)
+                return
             raise TTSError(
                 "Kokoro TTS requires optional 'kokoro' and 'sounddevice' packages."
             ) from exc
 
-        if self._pipeline is None:
-            self._pipeline = kokoro.KPipeline(lang_code=self.lang_code)
-
         try:
-            for _graphemes, _phonemes, audio in self._pipeline(cleaned, voice=self.voice):
-                sd.play(audio, samplerate=self.sample_rate_hz)
-                sd.wait()
+            if self._pipeline is None:
+                self._pipeline = kokoro.KPipeline(lang_code=self.lang_code)
+
+            chunks = split_sentences(cleaned) if self.chunk_sentences else [cleaned]
+            for chunk in chunks:
+                try:
+                    stream = self._pipeline(chunk, voice=self.voice, speed=self.speed)
+                except TypeError:
+                    stream = self._pipeline(chunk, voice=self.voice)
+                for _graphemes, _phonemes, audio in stream:
+                    sd.play(audio, samplerate=self.sample_rate_hz)
+                    sd.wait()
         except Exception as exc:
+            if self._fallback is not None:
+                self._speak_with_fallback(cleaned, exc)
+                return
             raise TTSError(f"Kokoro TTS playback failed: {exc}") from exc
 
 
@@ -174,13 +217,19 @@ def create_tts(
     *,
     piper_binary: str = "piper",
     piper_model: str | None = None,
+    kokoro_fallback: TextToSpeech | None = None,
 ) -> TextToSpeech:
     """Instantiate the configured local TTS backend."""
     backend = config.tts_backend.strip().lower()
     if backend == "say":
         return MacOSSayTTS(voice=config.tts_voice)
     if backend == "kokoro":
-        return KokoroTTS(voice=config.tts_voice or "af_heart")
+        fallback = (
+            kokoro_fallback
+            if kokoro_fallback is not None
+            else MacOSSayTTS(voice=config.tts_voice)
+        )
+        return KokoroTTS(voice=config.tts_voice or "af_heart", fallback=fallback)
     if backend == "piper":
         return PiperTTS(binary=piper_binary, model_path=piper_model or config.tts_voice)
     if backend in {"null", "none"}:

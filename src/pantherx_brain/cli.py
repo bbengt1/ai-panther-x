@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .adapters.sim_adapter import SimRobotAdapter
 from .brain import BrainService
-from .config import BrainConfig, LLMConfig, VisionConfig, VoiceConfig
+from .config import AssistantConfig, BrainConfig, LLMConfig, VisionConfig, VoiceConfig
 from .dashboard import run_dashboard
 from .llm import BrainPlanner
 from .memory import MemoryStore
@@ -333,6 +333,7 @@ def build_demo_config_from_args(args: argparse.Namespace) -> BrainConfig:
         cloud_available=not args.offline,
         database_path=Path(args.db),
         llm=build_llm_config_from_args(args),
+        assistant=AssistantConfig(expose_tools_to_planner=True),
     )
 
 
@@ -359,6 +360,7 @@ def build_voice_config_from_args(args: argparse.Namespace) -> BrainConfig:
         database_path=Path(args.db),
         voice=voice_cfg,
         llm=build_llm_config_from_args(args),
+        assistant=AssistantConfig(expose_tools_to_planner=True),
     )
 
 
@@ -393,6 +395,7 @@ def build_poc_config_from_args(args: argparse.Namespace) -> BrainConfig:
         voice=voice_cfg,
         vision=vision_cfg,
         llm=build_llm_config_from_args(args),
+        assistant=AssistantConfig(expose_tools_to_planner=True),
     )
 
 
