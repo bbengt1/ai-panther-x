@@ -403,3 +403,90 @@ def test_panther_x_adapter_emote_hooks_fail_closed() -> None:
     # Emergency stop remains non-raising
     stop_res = controller.emergency_stop()
     assert stop_res.accepted is False
+
+
+# -- Phase 6B + 6C proactive greeting integration -----------------------------
+
+
+def test_hang_out_greeting_enqueues_proactive_event_with_cooldown_and_stop_preemption(
+    tmp_path: Path,
+) -> None:
+    brain, _, _, scene_store = _make_brain(tmp_path)
+    assert brain.companion is not None
+
+    resp = brain.handle_utterance("Panther, hang out")
+    assert resp.ok is True
+    assert brain.companion.mode == CompanionMode.HANG_OUT
+
+    # Person enters view -> companion greeting lands on brain.proactive_queue
+    scene_store.update(
+        SceneState(
+            detections=(
+                Detection(
+                    label="person",
+                    confidence=0.94,
+                    bbox=BoundingBox(0.3, 0.2, 0.7, 0.8),
+                    bearing=Bearing.CENTER,
+                    proximity=Proximity.MEDIUM,
+                ),
+            )
+        )
+    )
+    tick = brain.companion.step(dt=0.2)
+    assert tick.action_taken == "greet_person"
+    assert tick.greeting_text is not None
+
+    events = brain.poll_proactive_events()
+    assert len(events) == 1
+    assert events[0].kind == "greeting"
+    assert events[0].source == "companion"
+    assert events[0].text == tick.greeting_text
+
+    # Person leaves and re-enters immediately -> cooldown prevents duplicate proactive greeting
+    scene_store.update(SceneState(detections=()))
+    brain.companion.step(dt=0.2)
+    scene_store.update(
+        SceneState(
+            detections=(
+                Detection(
+                    label="person",
+                    confidence=0.94,
+                    bbox=BoundingBox(0.3, 0.2, 0.7, 0.8),
+                    bearing=Bearing.CENTER,
+                    proximity=Proximity.MEDIUM,
+                ),
+            )
+        )
+    )
+    brain.companion.step(dt=0.2)
+    assert brain.poll_proactive_events() == []
+
+
+def test_stop_preempts_queued_companion_greeting(tmp_path: Path) -> None:
+    brain, _, _, scene_store = _make_brain(tmp_path)
+    assert brain.companion is not None
+
+    brain.handle_utterance("Panther, hang out")
+    scene_store.update(
+        SceneState(
+            detections=(
+                Detection(
+                    label="person",
+                    confidence=0.92,
+                    bbox=BoundingBox(0.3, 0.2, 0.7, 0.8),
+                    bearing=Bearing.CENTER,
+                    proximity=Proximity.MEDIUM,
+                ),
+            )
+        )
+    )
+    brain.companion.step(dt=0.2)
+    assert brain.proactive_queue.pending_count == 1
+
+    # Emergency stop clears the queued greeting, suppresses proactive speech, and exits hang_out
+    stop_resp = brain.handle_utterance("Panther, stop!")
+    assert stop_resp.ok is True
+    assert brain.companion.mode == CompanionMode.OFF
+    assert brain.proactive_queue.suppressed is True
+    assert brain.proactive_queue.pending_count == 0
+    assert brain.poll_proactive_events() == []

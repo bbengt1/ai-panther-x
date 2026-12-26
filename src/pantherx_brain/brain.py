@@ -142,14 +142,18 @@ class BrainService:
             if config.assistant.enable_connectors:
                 register_default_connectors(self.tool_registry)
             self._expose_tools_to_planner = config.assistant.expose_tools_to_planner
+        self.proactive_queue = ProactiveEventQueue()
         if companion is not None:
             self.companion: CompanionBehavior | None = companion
+            if not self.companion.has_greeting_callback:
+                self.companion.set_greeting_callback(self._enqueue_companion_greeting)
         elif self.controller is not None:
             self.companion = CompanionBehavior(
                 controller=self.controller,
                 perception=self.scene_store,
                 safety=self.safety,
                 navigator=self.navigator if isinstance(self.navigator, LocalNavigator) else None,
+                on_greeting=self._enqueue_companion_greeting,
             )
         else:
             self.companion = None
@@ -164,7 +168,6 @@ class BrainService:
                 base_url=config.assistant.cloud_llm_base_url,
                 model=config.assistant.cloud_llm_model,
             )
-        self.proactive_queue = ProactiveEventQueue()
 
     def _current_stop_epoch(self) -> int:
         with self._stop_lock:
@@ -260,6 +263,22 @@ class BrainService:
                 callback()
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning("Proactive speech cancel callback failed: %s", exc)
+
+    def _enqueue_companion_greeting(self, text: str) -> None:
+        """Route CompanionBehavior person-entry greetings through the proactive speech queue."""
+        cooldown = (
+            self.companion.greeting_cooldown_s
+            if self.companion is not None
+            else 60.0
+        )
+        self.enqueue_proactive_event(
+            kind="greeting",
+            text=text,
+            priority=1,
+            dedupe_key="companion:person_greeting",
+            cooldown_seconds=cooldown,
+            source="companion",
+        )
 
     def set_proactive_preempt_callback(self, callback: Callable[[], None] | None) -> None:
         """Register a callback (e.g. VoiceLoop speech cancel) invoked on every emergency stop."""
