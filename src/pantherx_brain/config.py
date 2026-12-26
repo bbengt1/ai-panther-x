@@ -24,6 +24,16 @@ class VoiceConfig:
     sample_rate_hz: int = 16000
     silence_rms_threshold: float = 0.005  # 0.0 disables the pre-STT silence gate
     stt_language: str | None = "en"
+    # Energy-VAD utterance capture (wake-word mode only). Bypassed automatically when
+    # silence_rms_threshold <= 0.0 or vad_enabled is False (fixed-duration capture).
+    vad_enabled: bool = True
+    vad_chunk_ms: int = 100
+    vad_pre_roll_seconds: float = 0.5
+    vad_silence_seconds: float = 0.8
+    vad_max_seconds: float = 10.0
+    # Returns an empty frame when no speech starts within this window so VoiceLoop can
+    # poll the proactive event queue (due timers/greetings) about once per second.
+    vad_idle_timeout_seconds: float = 1.0
 
 
 @dataclass(slots=True)
