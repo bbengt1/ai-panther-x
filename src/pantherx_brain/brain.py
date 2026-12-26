@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
+from .assistant.builtin_tools import register_builtin_tools
+from .assistant.connectors import register_default_connectors
+from .assistant.conversation import ConversationMemory
+from .assistant.tools import ToolRegistry, ToolResult
 from .config import BrainConfig
 from .llm import (
+    AssistantToolCall,
     BrainPlanner,
     InvalidToolCallError,
     PlannerContext,
@@ -15,7 +23,7 @@ from .llm import (
     create_planner,
     summarize_scene,
 )
-from .memory import MemoryStore
+from .memory import MemoryStore, TimerReminderRecord
 from .models import (
     CommandName,
     CommandResult,
@@ -37,6 +45,25 @@ from .vision.vlm import SceneDescriber, SceneDescriptionError, create_scene_desc
 from .voice.fast_path import EmergencySafetyFastPath, SafetyFastPath
 
 logger = logging.getLogger(__name__)
+
+_TIMER_FOR_RE = re.compile(
+    r"^(?:set|start)\s+(?:a\s+)?timer\s+for\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)(?:\s+(?:for|called|named|labeled)\s+(.+))?$"
+)
+_TIMER_PREFIX_RE = re.compile(
+    r"^(?:set|start)\s+(?:a\s+)?(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\s+timer(?:\s+(?:for|called|named|labeled)\s+(.+))?$"
+)
+_REMINDER_RE = re.compile(
+    r"^(?:remind\s+me|set\s+(?:a\s+)?reminder)\s+in\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\s+(?:to\s+)?(.+)$"
+)
+
+def _duration_to_seconds(amount_str: str, unit: str) -> int:
+    amount = float(amount_str)
+    u = unit.lower()
+    if u.startswith("h"):
+        return max(1, int(round(amount * 3600)))
+    if u.startswith("m"):
+        return max(1, int(round(amount * 60)))
+    return max(1, int(round(amount)))
 
 
 @dataclass(slots=True)
@@ -67,6 +94,8 @@ class BrainService:
         frame_provider: Callable[[], CameraFrame | None] | None = None,
         controller: RobotController | None = None,
         navigator: Navigator | None = None,
+        tool_registry: ToolRegistry | None = None,
+        conversation_memory: ConversationMemory | None = None,
     ) -> None:
         self.config = config
         self.adapter = adapter
@@ -88,6 +117,27 @@ class BrainService:
             self.controller = navigator.controller
         else:
             self.controller = None
+        self.conversation_memory: ConversationMemory = (
+            conversation_memory
+            if conversation_memory is not None
+            else ConversationMemory(
+                self.memory,
+                window=config.assistant.conversation_window,
+            )
+        )
+        if tool_registry is not None:
+            self.tool_registry: ToolRegistry = tool_registry
+            self._expose_tools_to_planner = True
+        else:
+            self.tool_registry = ToolRegistry(
+                confirmation_timeout_seconds=config.assistant.confirmation_timeout_seconds,
+                robot_name=config.robot_name,
+            )
+            if config.assistant.enable_builtin_tools:
+                register_builtin_tools(self.tool_registry, self.memory)
+            if config.assistant.enable_connectors:
+                register_default_connectors(self.tool_registry)
+            self._expose_tools_to_planner = config.assistant.expose_tools_to_planner
         self._stop_lock = threading.Lock()
         self._stop_epoch: int = 0
 
@@ -119,7 +169,7 @@ class BrainService:
             self.memory.log_event("command", CommandName.STOP.value)
             self.memory.set_task("stopping")
             self.memory.log_event("response", fast_stop.message)
-            self.memory.record_turn(transcript, fast_stop.message, tool_name=ToolName.STOP.value)
+            self.conversation_memory.add_turn(transcript, fast_stop.message, tool_name=ToolName.STOP.value)
             self._log_state_snapshot(fast_stop.state)
         except Exception as exc:
             logger.warning("Memory logging failed during fast-path stop: %s", exc)
@@ -139,6 +189,7 @@ class BrainService:
 
     def _sync_navigation_for_command(self, command: RobotCommand) -> None:
         if command.name == CommandName.STOP:
+            self.tool_registry.clear_pending_confirmation()
             self._stop_navigator()
             return
         if command.name == CommandName.STAND:
@@ -157,6 +208,15 @@ class BrainService:
             return
         if command.name == CommandName.PATROL and isinstance(self.navigator, LocalNavigator):
             self.navigator.start_patrol(area=command.value)
+
+    def check_due_timers(
+        self,
+        *,
+        now: datetime | None = None,
+        mark_fired: bool = True,
+    ) -> list[TimerReminderRecord]:
+        """Return any active timers/reminders that are due (optionally marking them fired)."""
+        return self.memory.due_timers_reminders(now=now, mark_fired=mark_fired)
 
     def visualizer_snapshot(self) -> VisualizerSnapshot:
         """Return the current 2D top-down visualizer snapshot for the operator dashboard."""
@@ -201,12 +261,13 @@ class BrainService:
     def handle_utterance(self, utterance: str, requested_by: str = "operator") -> BrainResponse:
         transcript = utterance.strip()
 
-        # Run safety fast-path BEFORE any memory logging or planner work so a
-        # SQLite failure or slow LLM call can never delay or block emergency_stop().
+        # Run safety fast-path BEFORE any memory logging, confirmation, or planner work
+        # so a SQLite failure or slow LLM call can never delay or block emergency_stop().
         if transcript:
             fast_stop = self.fast_path.handle_if_stop(transcript)
             if fast_stop is not None:
                 self._bump_stop_epoch()
+                self.tool_registry.clear_pending_confirmation()
                 self._stop_navigator()
                 self._safe_log_fast_path_stop(transcript, fast_stop)
                 return BrainResponse(fast_stop.accepted, transcript, fast_stop.message, fast_stop.state)
@@ -220,6 +281,15 @@ class BrainService:
         stop_epoch = self._current_stop_epoch()
         self.adapter.heartbeat()
 
+        # Check pending confirmation gate before planner or deterministic routing.
+        confirmation_result = self.tool_registry.handle_confirmation_reply(transcript)
+        if confirmation_result is not None:
+            return self._respond_tool_result(
+                confirmation_result,
+                transcript=transcript,
+                tool_name=str(confirmation_result.data.get("tool", "confirmation")),
+            )
+
         normalized = self._normalize_utterance(transcript)
         if normalized in {"status", "state"}:
             return self._respond(True, transcript, self._status_summary(self.get_state()))
@@ -232,9 +302,14 @@ class BrainService:
                 utterance=transcript,
                 robot_state=self.get_state(),
                 scene=self.scene_store.latest_scene(),
-                recent_turns=tuple(self.memory.recent_turns(limit=6)),
+                recent_turns=self.conversation_memory.window(),
                 last_task=self.memory.last_task(),
                 robot_name=self.config.robot_name,
+                extra_tool_schemas=(
+                    tuple(self.tool_registry.schemas()) if self._expose_tools_to_planner else ()
+                ),
+                conversation_summary=self.conversation_memory.summary(),
+                persona_style=self.config.assistant.persona_style,
             )
             try:
                 decision = self.planner.plan(context)
@@ -246,12 +321,18 @@ class BrainService:
                 self.memory.log_event("planner_fallback", str(exc))
                 logger.warning("Local planner unavailable, falling back to fixed command set: %s", exc)
             else:
-                return self._execute_tool_call(
-                    decision.tool_call,
-                    transcript=transcript,
-                    requested_by=requested_by,
-                    stop_epoch=stop_epoch,
-                )
+                if decision.assistant_tool_call is not None:
+                    return self._execute_assistant_tool_call(
+                        decision.assistant_tool_call,
+                        transcript=transcript,
+                    )
+                if decision.tool_call is not None:
+                    return self._execute_tool_call(
+                        decision.tool_call,
+                        transcript=transcript,
+                        requested_by=requested_by,
+                        stop_epoch=stop_epoch,
+                    )
 
         deterministic_tool = self._plan_scene_query(transcript)
         if deterministic_tool is not None:
@@ -261,6 +342,12 @@ class BrainService:
                 requested_by=requested_by,
                 stop_epoch=stop_epoch,
             )
+
+        assistant_fallback = self._plan_assistant_fallback(transcript)
+        if assistant_fallback is not None:
+            if isinstance(assistant_fallback, str):
+                return self._respond(True, transcript, assistant_fallback, tool_name="conversation_memory")
+            return self._execute_assistant_tool_call(assistant_fallback, transcript=transcript)
 
         planned = self.plan_utterance(transcript, requested_by=requested_by)
         if planned is None:
@@ -294,9 +381,160 @@ class BrainService:
         if planned.command.name == CommandName.SPEAK and planned.command.value:
             self.memory.remember("last_spoken_text", planned.command.value)
         self.memory.log_event("response", result.message)
-        self.memory.record_turn(transcript, result.message, tool_name=planned.command.name.value)
+        self.conversation_memory.add_turn(transcript, result.message, tool_name=planned.command.name.value)
         self._log_state_snapshot(state)
         return BrainResponse(result.accepted, transcript, result.message, state)
+
+    def _execute_assistant_tool_call(
+        self,
+        call: AssistantToolCall,
+        *,
+        transcript: str,
+    ) -> BrainResponse:
+        result = self.tool_registry.invoke(call.name, call.arguments)
+        return self._respond_tool_result(result, transcript=transcript, tool_name=call.name)
+
+    def _respond_tool_result(
+        self,
+        result: ToolResult,
+        *,
+        transcript: str,
+        tool_name: str,
+    ) -> BrainResponse:
+        self.memory.log_event("assistant_tool", tool_name)
+        self.memory.set_task(f"running {tool_name}")
+        return self._respond(result.ok, transcript, result.spoken, tool_name=tool_name)
+
+    def _plan_assistant_fallback(self, utterance: str) -> AssistantToolCall | str | None:
+        """Deterministic offline fallback for Phase 6A assistant queries."""
+        normalized = self._normalize_utterance(utterance)
+
+        # Multi-turn recall of previous question
+        if normalized in {
+            "what did i just ask",
+            "what did i just say",
+            "what was my last question",
+            "repeat my last question",
+        }:
+            last = self.conversation_memory.last_turn()
+            if last is None:
+                return "We have not had an earlier turn yet."
+            return f"You just asked: {last.utterance}"
+
+        # Time / date / day / tomorrow (including follow-ups like "and what day is it?")
+        if self.tool_registry.get("get_time") is not None:
+            if normalized in {"what time is it", "what's the time", "whats the time", "current time", "tell me the time"}:
+                return AssistantToolCall(name="get_time", arguments={"kind": "time"})
+            if normalized in {
+                "what day is it",
+                "and what day is it",
+                "what day is today",
+                "what is today's date",
+                "whats the date",
+                "what's the date",
+                "what is the date",
+                "and the date",
+            }:
+                return AssistantToolCall(name="get_time", arguments={"kind": "day"})
+            if normalized in {"and tomorrow", "what day is tomorrow", "whats tomorrow", "what's tomorrow"}:
+                return AssistantToolCall(name="get_time", arguments={"kind": "tomorrow"})
+
+        # Timers
+        if self.tool_registry.get("set_timer") is not None:
+            match = _TIMER_FOR_RE.match(normalized) or _TIMER_PREFIX_RE.match(normalized)
+            if match is not None:
+                seconds = _duration_to_seconds(match.group(1), match.group(2))
+                label = (match.group(3) or "").strip()
+                args: dict[str, Any] = {"duration_seconds": seconds}
+                if label:
+                    args["label"] = label
+                return AssistantToolCall(name="set_timer", arguments=args)
+
+        # Reminders
+        if self.tool_registry.get("set_reminder") is not None:
+            rem_match = _REMINDER_RE.match(normalized)
+            if rem_match is not None:
+                seconds = _duration_to_seconds(rem_match.group(1), rem_match.group(2))
+                label = rem_match.group(3).strip()
+                return AssistantToolCall(
+                    name="set_reminder",
+                    arguments={"label": label, "duration_seconds": seconds},
+                )
+
+        # List timers / reminders
+        if self.tool_registry.get("list_timers") is not None:
+            if normalized in {
+                "list timers",
+                "what timers are set",
+                "active timers",
+                "show timers",
+                "list reminders",
+                "what reminders do i have",
+                "active reminders",
+            }:
+                kind = "reminder" if "reminder" in normalized else None
+                args = {"kind": kind} if kind else {}
+                return AssistantToolCall(name="list_timers", arguments=args)
+
+        # Cancel timers / reminders
+        if self.tool_registry.get("cancel_timer") is not None:
+            if normalized in {"cancel timer", "cancel timers", "cancel all timers", "clear timers"}:
+                return AssistantToolCall(name="cancel_timer", arguments={"kind": "timer"})
+            if normalized in {"cancel reminder", "cancel reminders", "cancel all reminders"}:
+                return AssistantToolCall(name="cancel_timer", arguments={"kind": "reminder"})
+            for prefix in ("cancel timer for ", "cancel the timer for ", "cancel timer "):
+                if normalized.startswith(prefix):
+                    label = normalized[len(prefix) :].strip()
+                    if label:
+                        return AssistantToolCall(
+                            name="cancel_timer",
+                            arguments={"kind": "timer", "label": label},
+                        )
+
+        # Save notes
+        if self.tool_registry.get("save_note") is not None:
+            raw_stripped = utterance.strip()
+            for prefix in (
+                "remember that ",
+                "remember to ",
+                "remember ",
+                "save a note that ",
+                "save a note ",
+                "save note ",
+                "take a note that ",
+                "take a note ",
+                "note that ",
+            ):
+                if normalized.startswith(prefix):
+                    idx = raw_stripped.lower().find(prefix)
+                    content = (
+                        raw_stripped[idx + len(prefix) :].strip().rstrip(".!?").strip()
+                        if idx != -1
+                        else normalized[len(prefix) :].strip()
+                    )
+                    if content:
+                        return AssistantToolCall(name="save_note", arguments={"content": content})
+
+        # Recall notes
+        if self.tool_registry.get("recall_notes") is not None:
+            if normalized in {
+                "what did i ask you to remember",
+                "what did you remember",
+                "recall notes",
+                "recall my notes",
+                "list notes",
+                "list my notes",
+                "show my notes",
+                "what are my notes",
+            }:
+                return AssistantToolCall(name="recall_notes", arguments={})
+            for prefix in ("search notes for ", "recall notes about ", "find note about ", "find notes about "):
+                if normalized.startswith(prefix):
+                    query = normalized[len(prefix) :].strip()
+                    if query:
+                        return AssistantToolCall(name="recall_notes", arguments={"query": query})
+
+        return None
 
     def _execute_tool_call(
         self,
@@ -308,6 +546,7 @@ class BrainService:
     ) -> BrainResponse:
         if tool_call.name == ToolName.STOP:
             self._bump_stop_epoch()
+            self.tool_registry.clear_pending_confirmation()
             result = self.adapter.emergency_stop()
             self._stop_navigator()
             state = self.get_state()
@@ -315,7 +554,7 @@ class BrainService:
             self.memory.log_event("command", CommandName.STOP.value)
             self.memory.set_task("stopping")
             self.memory.log_event("response", result.message)
-            self.memory.record_turn(transcript, result.message, tool_name=ToolName.STOP.value)
+            self.conversation_memory.add_turn(transcript, result.message, tool_name=ToolName.STOP.value)
             self._log_state_snapshot(state)
             return BrainResponse(result.accepted, transcript, result.message, state)
 
@@ -416,7 +655,7 @@ class BrainService:
         self.memory.log_event("command", command.name.value)
         self.memory.set_task(rationale)
         self.memory.log_event("response", result.message)
-        self.memory.record_turn(transcript, result.message, tool_name=tool_name.value)
+        self.conversation_memory.add_turn(transcript, result.message, tool_name=tool_name.value)
         self._log_state_snapshot(state)
         return BrainResponse(result.accepted, transcript, result.message, state)
 
@@ -490,9 +729,9 @@ class BrainService:
         normalized = utterance.strip().lower()
         wake = f"{self.config.robot_name.lower()},"
         if normalized.startswith(wake):
-            normalized = normalized[len(wake):].strip()
+            normalized = normalized[len(wake) :].strip()
         elif normalized.startswith(self.config.robot_name.lower()):
-            normalized = normalized[len(self.config.robot_name):].strip(" ,")
+            normalized = normalized[len(self.config.robot_name) :].strip(" ,")
         return normalized.rstrip(".!?").strip()
 
     def plan_utterance(self, utterance: str, requested_by: str) -> PlannedAction | None:
@@ -568,7 +807,7 @@ class BrainService:
         state = self.get_state()
         self.memory.log_event("response", spoken_response)
         if transcript:
-            self.memory.record_turn(transcript, spoken_response, tool_name=tool_name)
+            self.conversation_memory.add_turn(transcript, spoken_response, tool_name=tool_name)
         self._log_state_snapshot(state)
         return BrainResponse(ok, transcript, spoken_response, state)
 
