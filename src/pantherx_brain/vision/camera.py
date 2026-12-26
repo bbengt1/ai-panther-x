@@ -325,3 +325,66 @@ class RecordedFrameSource:
 
     def close(self) -> None:
         self.closed = True
+
+
+_JPEG_SOI = b"\xff\xd8\xff"
+
+
+def encode_frame_jpeg(
+    frame: CameraFrame | None,
+    *,
+    max_width: int = 640,
+    quality: int = 75,
+) -> bytes | None:
+    """Lazily encode a CameraFrame to a downscaled JPEG for the live dashboard feed.
+
+    Returns ``None`` when no encodable image is available (e.g. ``--sim-vision``
+    synthetic frames or missing optional OpenCV dependencies) so callers can
+    degrade gracefully without raising.
+    """
+    if frame is None or frame.data is None:
+        return None
+    if max_width <= 0:
+        raise ValueError("max_width must be positive")
+    clamped_quality = max(1, min(100, int(quality)))
+    data = frame.data
+
+    if isinstance(data, bytes | bytearray | memoryview):
+        raw = bytes(data)
+        return raw if raw.startswith(_JPEG_SOI) else None
+
+    if isinstance(data, str | Path):
+        path = Path(data)
+        if not path.is_file():
+            return None
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        return raw if raw.startswith(_JPEG_SOI) else None
+
+    dims = _frame_dimensions(data)
+    if dims is None or dims[0] <= 0 or dims[1] <= 0:
+        return None
+    width, height = dims
+
+    try:
+        cv2 = importlib.import_module("cv2")
+        image = data
+        if width > max_width:
+            scale = max_width / float(width)
+            new_height = max(1, round(height * scale))
+            image = cv2.resize(data, (max_width, new_height), interpolation=cv2.INTER_AREA)
+        ok, encoded = cv2.imencode(
+            ".jpg",
+            image,
+            [int(cv2.IMWRITE_JPEG_QUALITY), clamped_quality],
+        )
+    except Exception:
+        return None
+    if not ok:
+        return None
+    tobytes = getattr(encoded, "tobytes", None)
+    if callable(tobytes):
+        return bytes(tobytes())
+    return bytes(encoded)
