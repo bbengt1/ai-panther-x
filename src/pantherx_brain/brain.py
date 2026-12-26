@@ -13,6 +13,7 @@ from .assistant.builtin_tools import register_builtin_tools
 from .assistant.connectors import register_default_connectors
 from .assistant.conversation import ConversationMemory
 from .assistant.tools import ToolRegistry, ToolResult
+from .companion import CompanionBehavior, CompanionMode, DogEmote, EmoteController
 from .config import BrainConfig
 from .llm import (
     AssistantToolCall,
@@ -96,6 +97,7 @@ class BrainService:
         navigator: Navigator | None = None,
         tool_registry: ToolRegistry | None = None,
         conversation_memory: ConversationMemory | None = None,
+        companion: CompanionBehavior | None = None,
     ) -> None:
         self.config = config
         self.adapter = adapter
@@ -138,6 +140,17 @@ class BrainService:
             if config.assistant.enable_connectors:
                 register_default_connectors(self.tool_registry)
             self._expose_tools_to_planner = config.assistant.expose_tools_to_planner
+        if companion is not None:
+            self.companion: CompanionBehavior | None = companion
+        elif self.controller is not None:
+            self.companion = CompanionBehavior(
+                controller=self.controller,
+                perception=self.scene_store,
+                safety=self.safety,
+                navigator=self.navigator if isinstance(self.navigator, LocalNavigator) else None,
+            )
+        else:
+            self.companion = None
         self._stop_lock = threading.Lock()
         self._stop_epoch: int = 0
 
@@ -175,6 +188,11 @@ class BrainService:
             logger.warning("Memory logging failed during fast-path stop: %s", exc)
 
     def _stop_navigator(self) -> None:
+        if self.companion is not None:
+            try:
+                self.companion.emergency_stop()
+            except Exception as exc:
+                logger.warning("Companion stop failed during halt: %s", exc)
         try:
             if isinstance(self.navigator, LocalNavigator):
                 self.navigator.emergency_stop(notify_adapter=False)
@@ -192,6 +210,13 @@ class BrainService:
             self.tool_registry.clear_pending_confirmation()
             self._stop_navigator()
             return
+        if self.companion is not None and command.name in {
+            CommandName.PATROL,
+            CommandName.GO_TO_WAYPOINT,
+            CommandName.RETURN_HOME,
+            CommandName.FOLLOW_ME,
+        }:
+            self.companion.pause_or_exit(f"navigation:{command.name.value}")
         if command.name == CommandName.STAND:
             if self.controller is not None:
                 self.controller.stand()
@@ -225,10 +250,28 @@ class BrainService:
         last_spoken = state.last_spoken_text or (
             latest_response["payload"] if latest_response is not None else None
         )
+        companion_mode = self.companion.mode.value if self.companion is not None else "off"
+        companion_mood = (
+            self.companion.mood.value
+            if self.companion is not None and self.companion.mode != CompanionMode.OFF
+            else (
+                self.controller.mood.value
+                if isinstance(self.controller, SimulatedRobotController)
+                else "calm"
+            )
+        )
+        active_emote = (
+            self.controller.active_emote.value
+            if isinstance(self.controller, SimulatedRobotController)
+            and self.controller.active_emote is not None
+            else None
+        )
         if isinstance(self.navigator, LocalNavigator):
             return self.navigator.snapshot(
                 last_spoken=last_spoken,
                 last_command=state.last_command,
+                companion_mode=companion_mode,
+                companion_mood=companion_mood,
             )
         scene = self.scene_store.latest_scene()
         return VisualizerSnapshot(
@@ -244,6 +287,9 @@ class BrainService:
             last_spoken=last_spoken,
             gait_state=state.mode.value,
             collision_detected=False,
+            active_emote=active_emote,
+            companion_mode=companion_mode,
+            companion_mood=companion_mood,
         )
 
     def get_state(self) -> RobotState:
@@ -295,6 +341,15 @@ class BrainService:
             return self._respond(True, transcript, self._status_summary(self.get_state()))
         if "what were you doing" in normalized or "last task" in normalized:
             return self._respond(True, transcript, self.recall_last_task())
+
+        companion_response = self._handle_companion_or_emote(
+            normalized=normalized,
+            transcript=transcript,
+            requested_by=requested_by,
+            stop_epoch=stop_epoch,
+        )
+        if companion_response is not None:
+            return companion_response
 
         invalid_tool_error: InvalidToolCallError | None = None
         if self.planner is not None:
@@ -810,6 +865,110 @@ class BrainService:
             self.conversation_memory.add_turn(transcript, spoken_response, tool_name=tool_name)
         self._log_state_snapshot(state)
         return BrainResponse(ok, transcript, spoken_response, state)
+
+    def _handle_companion_or_emote(
+        self,
+        *,
+        normalized: str,
+        transcript: str,
+        requested_by: str,
+        stop_epoch: int,
+    ) -> BrainResponse | None:
+        """Handle Phase 6B spoken companion-mode and dog-emote triggers safely."""
+        mode_triggers: dict[str, CompanionMode] = {
+            "hang out": CompanionMode.HANG_OUT,
+            "hangout": CompanionMode.HANG_OUT,
+            "companion mode": CompanionMode.HANG_OUT,
+            "heel": CompanionMode.HEEL,
+            "chill": CompanionMode.CHILL,
+            "chill mode": CompanionMode.CHILL,
+            "companion off": CompanionMode.OFF,
+            "stop hanging out": CompanionMode.OFF,
+            "stop companion": CompanionMode.OFF,
+        }
+        if normalized in mode_triggers:
+            target_mode = mode_triggers[normalized]
+            if self.companion is None:
+                return self._respond(
+                    False,
+                    transcript,
+                    "Companion mode requires a robot controller.",
+                )
+            if self._current_stop_epoch() != stop_epoch:
+                return self._respond(
+                    False,
+                    transcript,
+                    "Command aborted because emergency stop was triggered.",
+                )
+            try:
+                reply = self.companion.set_mode(target_mode, requested_by=requested_by)
+            except SafetyError as exc:
+                self.memory.log_event("safety_rejection", str(exc))
+                return self._respond(False, transcript, f"Command rejected: {exc}")
+            self.memory.log_event("companion_mode", target_mode.value)
+            self.memory.set_task(f"companion:{target_mode.value}")
+            return self._respond(True, transcript, reply)
+
+        emote_triggers: dict[str, DogEmote] = {
+            "lie down": DogEmote.LIE_DOWN,
+            "lay down": DogEmote.LIE_DOWN,
+            "shake": DogEmote.SHAKE_PAW,
+            "shake paw": DogEmote.SHAKE_PAW,
+            "give me your paw": DogEmote.SHAKE_PAW,
+            "bow": DogEmote.PLAY_BOW,
+            "play bow": DogEmote.PLAY_BOW,
+            "wiggle": DogEmote.HAPPY_WIGGLE,
+            "happy wiggle": DogEmote.HAPPY_WIGGLE,
+            "greet": DogEmote.GREET,
+            "say hi": DogEmote.GREET,
+            "rest": DogEmote.IDLE_REST,
+            "take a nap": DogEmote.IDLE_REST,
+        }
+        if normalized not in emote_triggers:
+            return None
+
+        emote = emote_triggers[normalized]
+        emote_target: EmoteController | None = None
+        if isinstance(self.controller, EmoteController):
+            emote_target = self.controller
+        elif isinstance(self.adapter, EmoteController):
+            emote_target = self.adapter
+
+        if emote_target is None:
+            return self._respond(
+                False,
+                transcript,
+                "This robot controller does not support dog emotes.",
+            )
+
+        safety_cmd = RobotCommand(
+            CommandName.SIT if emote == DogEmote.SIT else CommandName.STAND,
+            requested_by=requested_by,
+        )
+        try:
+            self.safety.validate(self.get_state(), safety_cmd)
+        except SafetyError as exc:
+            self.memory.log_event("safety_rejection", str(exc))
+            return self._respond(False, transcript, f"Command rejected: {exc}")
+
+        with self._stop_lock:
+            if self._stop_epoch != stop_epoch:
+                self.memory.log_event("stop_epoch_abort", f"emote:{emote.value}")
+                return self._respond(
+                    False,
+                    transcript,
+                    "Command aborted because emergency stop was triggered.",
+                )
+            result = emote_target.perform_emote(emote)
+
+        self.memory.log_event("emote", emote.value)
+        self.memory.set_task(f"emote:{emote.value}")
+        state = self.get_state()
+        self.memory.log_event("response", result.message)
+        self.memory.record_turn(transcript, result.message)
+        self.conversation_memory.add_turn(transcript, result.message)
+        self._log_state_snapshot(state)
+        return BrainResponse(result.accepted, transcript, result.message, state)
 
     def _status_summary(self, state: RobotState) -> str:
         fault = state.fault_state or "none"

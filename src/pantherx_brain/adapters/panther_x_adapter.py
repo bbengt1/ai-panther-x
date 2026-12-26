@@ -4,10 +4,24 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import NoReturn
 
+from ..companion.emotes import DogEmote
 from ..models import CommandName, CommandResult, RobotCommand, RobotMode, RobotPose, RobotState
 from ..robot_api import RobotAdapter
 
 DESIGN_DOC = "docs/PANTHERX_ADAPTER_DESIGN.md"
+
+# Stage 2 planned MirrorMe SDK action mappings (unverified until hardware bring-up;
+# zero vendor SDK imports exist in this codebase).
+EMOTE_SDK_ACTIONS: dict[DogEmote, str] = {
+    DogEmote.SIT: "posture.sit",
+    DogEmote.LIE_DOWN: "posture.lie_down",
+    DogEmote.SHAKE_PAW: "trick.shake_paw",
+    DogEmote.PLAY_BOW: "trick.play_bow",
+    DogEmote.HAPPY_WIGGLE: "trick.happy_wiggle",
+    DogEmote.LOOK_AT_PERSON: "head.track_person",
+    DogEmote.GREET: "trick.greet",
+    DogEmote.IDLE_REST: "posture.rest",
+}
 
 #: Fault label reported while no real robot link exists. ``SafetyPolicy`` rejects every
 #: command while ``fault_state`` is set, so the stub can never be mistaken for a ready robot.
@@ -157,6 +171,15 @@ class PantherXAdapter(RobotAdapter):
     def turn(self, angular_dps: float) -> None:
         self._unconfigured("turn")
 
+    # -- Companion emote hooks (Stage 2 stub; fail closed) ---------------------
+
+    def perform_emote(self, emote: DogEmote) -> CommandResult:
+        action = EMOTE_SDK_ACTIONS[emote]
+        self._unconfigured(f"perform_emote:{emote.value} ({action})")
+
+    def cancel_emote(self) -> None:
+        self._unconfigured("cancel_emote")
+
     # -- Planning helpers (pure, no hardware I/O) --------------------------------
 
     def clamp_linear_mps(self, linear_mps: float) -> float:
@@ -205,3 +228,9 @@ class PantherXRobotController:
 
     def emergency_stop(self) -> CommandResult:
         return self._adapter.emergency_stop()
+
+    def perform_emote(self, emote: DogEmote) -> CommandResult:
+        return self._adapter.perform_emote(emote)
+
+    def cancel_emote(self) -> None:
+        self._adapter.cancel_emote()

@@ -679,6 +679,8 @@ class LocalNavigator:
         *,
         last_spoken: str | None = None,
         last_command: str | None = None,
+        companion_mode: str = "off",
+        companion_mood: str | None = None,
     ) -> VisualizerSnapshot:
         """Build a 2D VisualizerSnapshot reflecting current pose, scene, and plan."""
         with self._lock:
@@ -700,6 +702,21 @@ class LocalNavigator:
             if not planned_path and self._current_plan is not None:
                 planned_path = self._current_plan.waypoints
             obstacles, targets = self._project_scene_for_visualizer(pose, scene)
+            active_emote = (
+                self.controller.active_emote.value
+                if isinstance(self.controller, SimulatedRobotController)
+                and self.controller.active_emote is not None
+                else None
+            )
+            resolved_mood = (
+                companion_mood
+                if companion_mood is not None
+                else (
+                    self.controller.mood.value
+                    if isinstance(self.controller, SimulatedRobotController)
+                    else "calm"
+                )
+            )
             return VisualizerSnapshot(
                 pose=pose,
                 obstacles=obstacles,
@@ -713,6 +730,9 @@ class LocalNavigator:
                 last_spoken=last_spoken,
                 gait_state=gait,
                 collision_detected=collision,
+                active_emote=active_emote,
+                companion_mode=companion_mode,
+                companion_mood=resolved_mood,
             )
 
     def _project_scene_for_visualizer(
