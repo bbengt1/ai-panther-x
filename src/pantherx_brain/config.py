@@ -34,6 +34,11 @@ class VoiceConfig:
     # Returns an empty frame when no speech starts within this window so VoiceLoop can
     # poll the proactive event queue (due timers/greetings) about once per second.
     vad_idle_timeout_seconds: float = 1.0
+    # Self-echo guard: drops STT transcripts that overlap Panther's own active or recent
+    # TTS output (never blocks emergency stop/freeze/halt). 0.0 disables echo filtering.
+    echo_guard_seconds: float = 1.5
+    # Brief reverb-tail pause after TTS before reopening a live microphone.
+    post_tts_cooldown_seconds: float = 0.35
 
 
 @dataclass(slots=True)
