@@ -96,6 +96,7 @@ class VoiceLoop:
         threshold: float,
         gated: bool,
         transcript: str | None,
+        duration_s: float | None = None,
     ) -> None:
         if not self.debug_audio:
             return
@@ -105,12 +106,18 @@ class VoiceLoop:
             f"gated={'yes' if gated else 'no'}",
             f"sent_to_stt={'no' if gated else 'yes'}",
         ]
+        if duration_s is not None:
+            parts.append(f"duration_s={duration_s:.2f}")
         if transcript is not None:
             parts.append(f"transcript={transcript!r}")
         print(" ".join(parts), flush=True)
 
     def run_once(self, requested_by: str = "voice") -> VoiceTurnResult:
         frame = self.capture.capture_utterance()
+        if not frame.pcm_bytes:
+            # Silent idle tick from energy-VAD capture (no speech within the idle timeout).
+            # Skip STT entirely; the caller polls the proactive queue right after this turn.
+            return VoiceTurnResult(transcript="", ignored=True)
         # Silence/energy gate: never hand silent or near-silent windows to Whisper,
         # which otherwise hallucinates repetition loops on room noise. Peak-chunk RMS
         # keeps brief utterances inside a multi-second window from being diluted.
@@ -118,13 +125,18 @@ class VoiceLoop:
         threshold = voice_config.silence_rms_threshold
         sample_rate = frame.sample_rate_hz or voice_config.sample_rate_hz
         peak_rms = compute_pcm16_peak_rms(frame.pcm_bytes, sample_rate=sample_rate)
+        duration_s = len(frame.pcm_bytes) / (2 * max(1, frame.channels) * max(1, sample_rate))
         gated = bool(frame.pcm_bytes) and is_silent_audio(
             frame, threshold=threshold, sample_rate=sample_rate
         )
         if gated:
             logger.debug("Skipping STT for silent audio frame (threshold=%.4f)", threshold)
             self._debug_audio(
-                peak_rms=peak_rms, threshold=threshold, gated=True, transcript=None
+                peak_rms=peak_rms,
+                threshold=threshold,
+                gated=True,
+                transcript=None,
+                duration_s=duration_s,
             )
             return VoiceTurnResult(transcript="", ignored=True)
         transcript = self.stt.transcribe(frame)
@@ -133,6 +145,7 @@ class VoiceLoop:
             threshold=threshold,
             gated=False,
             transcript=transcript,
+            duration_s=duration_s,
         )
         return self.process_transcript(transcript, requested_by=requested_by)
 

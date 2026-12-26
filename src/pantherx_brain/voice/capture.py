@@ -5,7 +5,8 @@ import importlib
 import math
 import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -190,6 +191,71 @@ class WakeWordGate:
         return extract_wake_command(cleaned, wake_word=self.wake_word)
 
 
+def _seconds_to_chunks(seconds: float, chunk_ms: int) -> int:
+    return max(1, round(seconds * 1000 / chunk_ms))
+
+
+def collect_vad_utterance(
+    chunks: Iterable[bytes],
+    *,
+    threshold: float,
+    chunk_ms: int = 100,
+    pre_roll_seconds: float = 0.5,
+    silence_seconds: float = 0.8,
+    max_seconds: float = 10.0,
+    idle_timeout_seconds: float = 1.0,
+) -> bytes:
+    """Collect one spoken utterance from a stream of fixed-length PCM16 chunks.
+
+    Pure standard library energy VAD:
+
+    * Idle: keep a rolling pre-roll buffer of the most recent quiet chunks. The first
+      chunk whose RMS is >= ``threshold`` starts an utterance, which begins with the
+      pre-roll buffer so the start of the wake word is never clipped. If no speech
+      starts within ``idle_timeout_seconds``, return ``b""`` (a silent idle tick).
+    * Recording: append chunks until ``silence_seconds`` of consecutive trailing quiet
+      has accumulated, or the utterance (including pre-roll) reaches ``max_seconds``.
+
+    If ``chunks`` is exhausted before either condition, whatever was collected is
+    returned (``b""`` if speech never started).
+    """
+    if chunk_ms <= 0:
+        raise ValueError("chunk_ms must be positive")
+    pre_roll: deque[bytes] = deque(maxlen=_seconds_to_chunks(pre_roll_seconds, chunk_ms))
+    idle_limit = _seconds_to_chunks(idle_timeout_seconds, chunk_ms)
+    silence_limit = _seconds_to_chunks(silence_seconds, chunk_ms)
+    max_chunks = _seconds_to_chunks(max_seconds, chunk_ms)
+
+    idle_chunks = 0
+    utterance: list[bytes] | None = None
+    quiet_run = 0
+
+    for chunk in chunks:
+        chunk = bytes(chunk)
+        loud = compute_pcm16_rms(chunk) >= threshold
+        if utterance is None:
+            if loud:
+                utterance = [*pre_roll, chunk]
+                quiet_run = 0
+                if len(utterance) >= max_chunks:
+                    break
+                continue
+            pre_roll.append(chunk)
+            idle_chunks += 1
+            if idle_chunks >= idle_limit:
+                return b""
+            continue
+
+        utterance.append(chunk)
+        quiet_run = 0 if loud else quiet_run + 1
+        if quiet_run >= silence_limit or len(utterance) >= max_chunks:
+            break
+
+    if utterance is None:
+        return b""
+    return b"".join(utterance)
+
+
 class SoundDeviceAudioCapture:
     """Microphone capture via sounddevice + numpy (lazy-imported for headless Linux CI)."""
 
@@ -202,6 +268,7 @@ class SoundDeviceAudioCapture:
         wait_for_trigger: Callable[[], None] | None = None,
         input_fn: Callable[[str], str] = input,
         importer: Callable[[str], Any] = importlib.import_module,
+        vad_enabled: bool | None = None,
     ) -> None:
         if duration_seconds <= 0:
             raise ValueError("duration_seconds must be positive")
@@ -210,6 +277,7 @@ class SoundDeviceAudioCapture:
         self.config = config or VoiceConfig()
         self.duration_seconds = duration_seconds
         self.channels = channels
+        self.vad_enabled = self.config.vad_enabled if vad_enabled is None else vad_enabled
         self._wait_for_trigger = wait_for_trigger
         self._input_fn = input_fn
         self._importer = importer
@@ -238,8 +306,52 @@ class SoundDeviceAudioCapture:
             device_list = devices
         return resolve_input_device(query, device_list)
 
+    def uses_vad(self) -> bool:
+        """Energy-VAD utterance capture applies in wake-word mode when enabled and gated."""
+        mode = self.config.wake_mode.strip().lower()
+        return (
+            mode in {"wake_word", "wake"}
+            and self.vad_enabled
+            and self.config.silence_rms_threshold > 0.0
+        )
+
+    def _capture_vad_utterance(self, sd: Any, sample_rate: int, device: int | str | None) -> bytes:
+        chunk_ms = self.config.vad_chunk_ms if self.config.vad_chunk_ms > 0 else 100
+        chunk_samples = max(1, int(sample_rate * chunk_ms / 1000))
+
+        def _read_chunks(stream: Any) -> Iterable[bytes]:
+            while True:
+                data, _overflowed = stream.read(chunk_samples)
+                tobytes = getattr(data, "tobytes", None)
+                yield tobytes() if callable(tobytes) else bytes(data)
+
+        try:
+            stream = sd.RawInputStream(
+                samplerate=sample_rate,
+                channels=self.channels,
+                dtype="int16",
+                blocksize=chunk_samples,
+                device=device,
+            )
+            with stream:
+                return collect_vad_utterance(
+                    _read_chunks(stream),
+                    threshold=self.config.silence_rms_threshold,
+                    chunk_ms=chunk_ms,
+                    pre_roll_seconds=self.config.vad_pre_roll_seconds,
+                    silence_seconds=self.config.vad_silence_seconds,
+                    max_seconds=self.config.vad_max_seconds,
+                    idle_timeout_seconds=self.config.vad_idle_timeout_seconds,
+                )
+        except Exception as exc:
+            raise AudioCaptureError(f"Failed to capture audio from microphone: {exc}") from exc
+
     def capture_utterance(self) -> AudioFrame:
         np, sd = self._load_backends()
+        if self.uses_vad():
+            sample_rate = self.config.sample_rate_hz
+            pcm = self._capture_vad_utterance(sd, sample_rate, self._select_device(sd))
+            return AudioFrame(pcm_bytes=pcm, sample_rate_hz=sample_rate, channels=self.channels)
         if self.config.wake_mode in {"push_to_talk", "ptt"}:
             if self._wait_for_trigger is not None:
                 self._wait_for_trigger()
