@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
 import threading
 from collections.abc import Callable, Sequence
 from http.server import ThreadingHTTPServer
 from threading import Event, Lock, Thread
 from types import TracebackType
+from typing import Any
 
 from .adapters.sim_adapter import SimRobotAdapter
 from .brain import BrainService
@@ -212,12 +215,15 @@ class PoCRuntime:
             navigator=self.navigator,
         )
 
+        self._lifecycle_lock = Lock()
+        self._stop_event = Event()
         self.audio_capture: AudioCapture = (
             audio_capture
             if audio_capture is not None
             else SoundDeviceAudioCapture(
                 self.config.voice,
                 duration_seconds=audio_duration_seconds,
+                stop_event=self._stop_event,
             )
         )
         self.stt: SpeechToText = (
@@ -244,10 +250,8 @@ class PoCRuntime:
             stt=self.stt,
             tts=self.tts,
             debug_audio=debug_audio,
+            stop_event=self._stop_event,
         )
-
-        self._lifecycle_lock = Lock()
-        self._stop_event = Event()
         self._nav_thread: Thread | None = None
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: Thread | None = None
@@ -322,6 +326,21 @@ class PoCRuntime:
         with self._lifecycle_lock:
             self._shutdown_unlocked(timeout=timeout)
 
+    @staticmethod
+    def _safe_server_shutdown(server: ThreadingHTTPServer) -> None:
+        try:
+            server.shutdown()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Dashboard HTTP shutdown warning: %s", exc)
+
+    def request_stop(self) -> None:
+        """Signal all loops (voice, nav, vision, proactive TTS) to stop immediately."""
+        self._stop_event.set()
+        self.voice_loop.cancel_proactive_speech()
+        publisher_stop_event = getattr(self.scene_publisher, "_stop_event", None)
+        if isinstance(publisher_stop_event, Event):
+            publisher_stop_event.set()
+
     def _shutdown_unlocked(self, timeout: float) -> None:
         self._stop_event.set()
         self._running = False
@@ -337,10 +356,14 @@ class PoCRuntime:
         server = self._http_server
         http_thread = self._http_thread
         if server is not None:
-            try:
-                server.shutdown()
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.warning("Dashboard HTTP shutdown warning: %s", exc)
+            shutdown_thread = Thread(
+                target=self._safe_server_shutdown,
+                args=(server,),
+                name="pantherx-http-shutdown",
+                daemon=True,
+            )
+            shutdown_thread.start()
+            shutdown_thread.join(min(timeout, 2.0))
             try:
                 server.server_close()
             except Exception as exc:  # pragma: no cover - defensive
@@ -466,18 +489,48 @@ def run_poc(
         piper_model=piper_model,
         debug_audio=debug_audio,
     )
-    with runtime:
-        vision_label = "sim" if sim_vision else f"camera({runtime.config.vision.camera_device})"
-        print(
-            f"Panther X MacBook PoC running "
-            f"[mode={runtime.config.voice.wake_mode} vision={vision_label} "
-            f"stt={runtime.config.voice.stt_backend} tts={runtime.config.voice.tts_backend} "
-            f"llm={'on' if runtime.config.llm.enabled else 'off'}]"
-        )
-        if runtime.dashboard_url is not None:
-            print(f"Dashboard:  {runtime.dashboard_url}")
-            print(f"Visualizer: {runtime.visualizer_url}")
-        return runtime.run_voice(
-            max_turns=max_turns,
-            on_turn=on_turn if on_turn is not None else _print_poc_turn,
-        )
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    previous_handlers: dict[signal.Signals, Any] = {}
+    interrupt_count = 0
+
+    def _handle_stop_signal(signum: int, _frame: Any) -> None:
+        nonlocal interrupt_count
+        interrupt_count += 1
+        runtime.request_stop()
+        if interrupt_count == 1:
+            print("\nStopping Panther X PoC (press Ctrl+C again to force quit)...", flush=True)
+            raise KeyboardInterrupt
+        os._exit(128 + signum)
+
+    try:
+        with runtime:
+            if is_main_thread:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    try:
+                        previous_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, _handle_stop_signal)
+                    except (OSError, ValueError):  # pragma: no cover - non-POSIX/embedded
+                        pass
+            vision_label = "sim" if sim_vision else f"camera({runtime.config.vision.camera_device})"
+            print(
+                f"Panther X MacBook PoC running "
+                f"[mode={runtime.config.voice.wake_mode} vision={vision_label} "
+                f"stt={runtime.config.voice.stt_backend} tts={runtime.config.voice.tts_backend} "
+                f"llm={'on' if runtime.config.llm.enabled else 'off'}]"
+            )
+            if runtime.dashboard_url is not None:
+                print(f"Dashboard:  {runtime.dashboard_url}")
+                print(f"Visualizer: {runtime.visualizer_url}")
+            try:
+                return runtime.run_voice(
+                    max_turns=max_turns,
+                    on_turn=on_turn if on_turn is not None else _print_poc_turn,
+                )
+            except KeyboardInterrupt:
+                return 0
+    finally:
+        for sig, prev in previous_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):  # pragma: no cover
+                pass

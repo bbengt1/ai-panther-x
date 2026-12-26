@@ -5,6 +5,7 @@ import importlib
 import math
 import re
 import sys
+import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -205,6 +206,7 @@ def collect_vad_utterance(
     max_seconds: float = 10.0,
     idle_timeout_seconds: float = 1.0,
     min_speech_chunks: int = 2,
+    stop_event: threading.Event | None = None,
 ) -> bytes:
     """Collect one spoken utterance from a stream of fixed-length PCM16 chunks.
 
@@ -234,6 +236,8 @@ def collect_vad_utterance(
     quiet_run = 0
 
     for chunk in chunks:
+        if stop_event is not None and stop_event.is_set():
+            return b""
         chunk = bytes(chunk)
         loud = compute_pcm16_rms(chunk) >= threshold
         if utterance is None:
@@ -281,6 +285,7 @@ class SoundDeviceAudioCapture:
         input_fn: Callable[[str], str] = input,
         importer: Callable[[str], Any] = importlib.import_module,
         vad_enabled: bool | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         if duration_seconds <= 0:
             raise ValueError("duration_seconds must be positive")
@@ -293,6 +298,7 @@ class SoundDeviceAudioCapture:
         self._wait_for_trigger = wait_for_trigger
         self._input_fn = input_fn
         self._importer = importer
+        self._stop_event = stop_event
 
     def _load_backends(self) -> tuple[Any, Any]:
         try:
@@ -332,7 +338,7 @@ class SoundDeviceAudioCapture:
         chunk_samples = max(1, int(sample_rate * chunk_ms / 1000))
 
         def _read_chunks(stream: Any) -> Iterable[bytes]:
-            while True:
+            while self._stop_event is None or not self._stop_event.is_set():
                 data, _overflowed = stream.read(chunk_samples)
                 tobytes = getattr(data, "tobytes", None)
                 yield tobytes() if callable(tobytes) else bytes(data)
@@ -355,11 +361,18 @@ class SoundDeviceAudioCapture:
                     max_seconds=self.config.vad_max_seconds,
                     idle_timeout_seconds=self.config.vad_idle_timeout_seconds,
                     min_speech_chunks=self.config.vad_min_speech_chunks,
+                    stop_event=self._stop_event,
                 )
         except Exception as exc:
             raise AudioCaptureError(f"Failed to capture audio from microphone: {exc}") from exc
 
     def capture_utterance(self) -> AudioFrame:
+        if self._stop_event is not None and self._stop_event.is_set():
+            return AudioFrame(
+                pcm_bytes=b"",
+                sample_rate_hz=self.config.sample_rate_hz,
+                channels=self.channels,
+            )
         np, sd = self._load_backends()
         if self.uses_vad():
             sample_rate = self.config.sample_rate_hz
