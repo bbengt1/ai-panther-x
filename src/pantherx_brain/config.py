@@ -54,6 +54,11 @@ class AssistantConfig:
     enable_builtin_tools: bool = True
     enable_connectors: bool = True
     expose_tools_to_planner: bool = False
+    # Phase 6C: optional cloud-LLM escalation. Strictly opt-in; API key comes from env only.
+    allow_cloud_escalation: bool = False
+    cloud_llm_base_url: str = ""
+    cloud_llm_model: str = ""
+    cloud_llm_timeout_seconds: float = 8.0
 
 
 @dataclass(slots=True)

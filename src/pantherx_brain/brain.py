@@ -12,6 +12,7 @@ from typing import Any
 from .assistant.builtin_tools import register_builtin_tools
 from .assistant.connectors import register_default_connectors
 from .assistant.conversation import ConversationMemory
+from .assistant.escalation import EscalatingPlanner, wrap_planner_with_escalation
 from .assistant.tools import ToolRegistry, ToolResult
 from .config import BrainConfig
 from .llm import (
@@ -37,6 +38,7 @@ from .navigation.controller import RobotController, SimulatedRobotController
 from .navigation.navigator import LocalNavigator, Navigator, VelocityCommand
 from .navigation.visualizer import VisualizerSnapshot
 from .perception import Bearing, NullPerceptionProvider, PerceptionProvider
+from .proactive import ProactiveEvent, ProactiveEventQueue
 from .robot_api import RobotAdapter
 from .safety import SafetyError, SafetyPolicy
 from .vision.camera import CameraFrame
@@ -140,6 +142,16 @@ class BrainService:
             self._expose_tools_to_planner = config.assistant.expose_tools_to_planner
         self._stop_lock = threading.Lock()
         self._stop_epoch: int = 0
+        self._proactive_preempt_callback: Callable[[], None] | None = None
+        if config.assistant.allow_cloud_escalation and not isinstance(self.planner, EscalatingPlanner):
+            self.planner = wrap_planner_with_escalation(
+                self.planner,
+                enabled=True,
+                timeout_seconds=config.assistant.cloud_llm_timeout_seconds,
+                base_url=config.assistant.cloud_llm_base_url,
+                model=config.assistant.cloud_llm_model,
+            )
+        self.proactive_queue = ProactiveEventQueue()
 
     def _current_stop_epoch(self) -> int:
         with self._stop_lock:
@@ -190,6 +202,7 @@ class BrainService:
     def _sync_navigation_for_command(self, command: RobotCommand) -> None:
         if command.name == CommandName.STOP:
             self.tool_registry.clear_pending_confirmation()
+            self._preempt_proactive_speech()
             self._stop_navigator()
             return
         if command.name == CommandName.STAND:
@@ -208,6 +221,108 @@ class BrainService:
             return
         if command.name == CommandName.PATROL and isinstance(self.navigator, LocalNavigator):
             self.navigator.start_patrol(area=command.value)
+
+    # -- Phase 6C proactive spoken events --------------------------------
+    def _preempt_proactive_speech(self) -> None:
+        """Emergency stop: drop queued proactive announcements and suppress new ones until the next command."""
+        try:
+            self.proactive_queue.suppress()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not clear proactive queue during stop: %s", exc)
+        callback = self._proactive_preempt_callback
+        if callback is not None:
+            try:
+                callback()
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("Proactive speech cancel callback failed: %s", exc)
+
+    def set_proactive_preempt_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register a callback (e.g. VoiceLoop speech cancel) invoked on every emergency stop."""
+        self._proactive_preempt_callback = callback
+
+    def enqueue_proactive_event(
+        self,
+        event: ProactiveEvent | None = None,
+        *,
+        kind: str = "greeting",
+        text: str | None = None,
+        priority: int = 0,
+        dedupe_key: str | None = None,
+        cooldown_seconds: float = 0.0,
+        source: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Phase 6B/connector hook: enqueue a proactive spoken event (greeting, home alert, ...)."""
+        if event is None:
+            if text is None or not text.strip():
+                return False
+            event = ProactiveEvent(
+                kind=kind,
+                text=text.strip(),
+                priority=priority,
+                dedupe_key=dedupe_key,
+                cooldown_seconds=cooldown_seconds,
+                source=source,
+                metadata=metadata,
+            )
+        return self.proactive_queue.publish(event)
+
+    def poll_proactive_events(
+        self,
+        *,
+        now: datetime | None = None,
+        max_events: int | None = None,
+    ) -> list[ProactiveEvent]:
+        """Enqueue due SQLite timers/reminders, then pop pending proactive events for speech.
+
+        Returns an empty list while proactive speech is suppressed after an emergency stop.
+        Never raises: SQLite failures are logged and ignored.
+        """
+        if self.proactive_queue.suppressed:
+            return []
+        try:
+            due = self.check_due_timers(now=now, mark_fired=True)
+        except Exception as exc:
+            logger.warning("Could not check due timers for proactive speech: %s", exc)
+            due = []
+        for record in due:
+            label = (record.label or "").strip()
+            if record.kind == "reminder":
+                text = f"Reminder: {label}." if label else "You have a reminder."
+                self.proactive_queue.publish(
+                    ProactiveEvent(
+                        kind="reminder_due",
+                        text=text,
+                        priority=6,
+                        dedupe_key=f"reminder:{record.id}",
+                        source="timers",
+                        metadata={"id": record.id},
+                    )
+                )
+            else:
+                generic = not label or label.lower() == "timer"
+                text = "Your timer is done." if generic else f"Your {label} timer is done."
+                self.proactive_queue.publish(
+                    ProactiveEvent(
+                        kind="timer_due",
+                        text=text,
+                        priority=5,
+                        dedupe_key=f"timer:{record.id}",
+                        source="timers",
+                        metadata={"id": record.id},
+                    )
+                )
+        events: list[ProactiveEvent] = []
+        while max_events is None or len(events) < max_events:
+            event = self.proactive_queue.pop_next()
+            if event is None:
+                break
+            events.append(event)
+        return events
+
+    def drain_proactive_events(self, *, now: datetime | None = None) -> list[ProactiveEvent]:
+        """Alias for poll_proactive_events()."""
+        return self.poll_proactive_events(now=now)
 
     def check_due_timers(
         self,
@@ -268,9 +383,14 @@ class BrainService:
             if fast_stop is not None:
                 self._bump_stop_epoch()
                 self.tool_registry.clear_pending_confirmation()
+                self._preempt_proactive_speech()
                 self._stop_navigator()
                 self._safe_log_fast_path_stop(transcript, fast_stop)
                 return BrainResponse(fast_stop.accepted, transcript, fast_stop.message, fast_stop.state)
+
+        # A real (non-stop) user command lifts the post-stop proactive-speech suppression.
+        if transcript:
+            self.proactive_queue.resume()
 
         self.memory.log_event("transcript", transcript)
 
@@ -547,6 +667,7 @@ class BrainService:
         if tool_call.name == ToolName.STOP:
             self._bump_stop_epoch()
             self.tool_registry.clear_pending_confirmation()
+            self._preempt_proactive_speech()
             result = self.adapter.emergency_stop()
             self._stop_navigator()
             state = self.get_state()

@@ -391,13 +391,18 @@ class PoCRuntime:
         """Run the voice loop until stopped, max_turns is reached, or input ends."""
         turns = 0
         while not self._stop_event.is_set() and (max_turns is None or turns < max_turns):
+            self.voice_loop.dispatch_proactive_events()
             try:
                 result = self.run_voice_turn()
             except (KeyboardInterrupt, EOFError, StopIteration):
                 break
             turns += 1
+            if result.ignored:
+                # Idle tick (silence or not addressed): safe moment for due timers/greetings.
+                self.voice_loop.dispatch_proactive_events()
             if on_turn is not None:
                 on_turn(result)
+        self.voice_loop.cancel_proactive_speech()
         return 0
 
     def run(
