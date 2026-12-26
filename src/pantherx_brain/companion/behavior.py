@@ -101,6 +101,19 @@ class CompanionBehavior:
         with self._lock:
             return self._last_greeting_text
 
+    @property
+    def greeting_cooldown_s(self) -> float:
+        return self._greeting_cooldown_s
+
+    @property
+    def has_greeting_callback(self) -> bool:
+        with self._lock:
+            return self._on_greeting is not None
+
+    def set_greeting_callback(self, callback: Callable[[str], None] | None) -> None:
+        with self._lock:
+            self._on_greeting = callback
+
     def set_mode(self, mode: CompanionMode, *, requested_by: str = "operator") -> str:
         """Switch companion mode, enforcing SafetyPolicy before enabling motion."""
         with self._lock:
