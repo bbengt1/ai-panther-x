@@ -6,6 +6,7 @@ from .camera import (
     FakeCameraSource,
     OpenCVCameraSource,
     RecordedFrameSource,
+    encode_frame_jpeg,
     list_system_camera_names,
     resolve_camera_device,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "bearing_from_center_x",
     "create_scene_describer",
     "encode_frame_image",
+    "encode_frame_jpeg",
     "list_system_camera_names",
     "normalize_bbox",
     "proximity_from_area",

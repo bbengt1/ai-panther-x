@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from .brain import BrainService
 from .navigation.visualizer import render_visualizer_html, snapshot_to_dict
+from .vision.camera import encode_frame_jpeg
 
 
 def make_handler(brain: BrainService) -> type[BaseHTTPRequestHandler]:
@@ -29,6 +30,20 @@ def make_handler(brain: BrainService) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/visualizer":
                 self._send_json(snapshot_to_dict(brain.visualizer_snapshot()))
+                return
+            if path == "/api/camera/frame.jpg":
+                jpeg = encode_frame_jpeg(brain.latest_camera_frame(), max_width=640, quality=75)
+                if jpeg is None:
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpeg)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(jpeg)
                 return
             if path == "/visualizer":
                 body = render_visualizer_html()

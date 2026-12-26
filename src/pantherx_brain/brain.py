@@ -5,7 +5,7 @@ import logging
 import re
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -400,14 +400,26 @@ class BrainService:
             and self.controller.active_emote is not None
             else None
         )
+        frame = self._latest_frame()
+        scene = self.scene_store.latest_scene()
+        camera_available = frame is not None
+        frame_width = frame.width if frame is not None and frame.width > 0 else scene.frame_width
+        frame_height = (
+            frame.height if frame is not None and frame.height > 0 else scene.frame_height
+        )
         if isinstance(self.navigator, LocalNavigator):
-            return self.navigator.snapshot(
+            snap = self.navigator.snapshot(
                 last_spoken=last_spoken,
                 last_command=state.last_command,
                 companion_mode=companion_mode,
                 companion_mood=companion_mood,
             )
-        scene = self.scene_store.latest_scene()
+            return replace(
+                snap,
+                camera_available=camera_available,
+                frame_width=frame_width,
+                frame_height=frame_height,
+            )
         return VisualizerSnapshot(
             pose=state.pose,
             obstacles=scene.obstacles,
@@ -424,7 +436,14 @@ class BrainService:
             active_emote=active_emote,
             companion_mode=companion_mode,
             companion_mood=companion_mood,
+            camera_available=camera_available,
+            frame_width=frame_width,
+            frame_height=frame_height,
         )
+
+    def latest_camera_frame(self) -> CameraFrame | None:
+        """Return the latest captured camera frame if a frame provider is wired."""
+        return self._latest_frame()
 
     def get_state(self) -> RobotState:
         return self.adapter.get_state()
