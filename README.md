@@ -96,4 +96,5 @@ python3 -m pytest
 ## Planning & Operator Docs
 
 - [MacBook PoC Operator Runbook](docs/OPERATOR_RUNBOOK.md): offline model setup, Studio Display verification, launch commands, and live demo script.
+- [Phase 6: Jarvis + Companion Dog plan](docs/PHASE6_JARVIS_COMPANION.md): "Jarvis with 4 legs" assistant tools, multi-turn memory, companion dog behaviors, proactive events, and safety invariants on top of the MacBook PoC.
 - [MacBook proof-of-concept architecture and phased plan](docs/POC_ARCHITECTURE.md): local voice loop, object detection, small local brain, and simulated navigation on the MacBook, plus the upgrade path in [HARDWARE.md](HARDWARE.md).

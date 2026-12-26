@@ -104,6 +104,9 @@ class SimulatedRobotController:
         self._last_collision_label: str | None = None
         self._collision_count: int = 0
         self._emergency_stopped: bool = False
+        if self._adapter is not None:
+            self._adapter.set_external_pose_control(True)
+            self._adapter.sync_pose(self._pose)
 
     @property
     def max_velocity_mps(self) -> float:
